@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 
-Ten example scripts covering the gateway's core capabilities. Each runs with `ts-node` against a local or managed gateway.
+Fourteen example scripts covering the gateway's core capabilities. Each runs with `ts-node` against a local or managed gateway.
 
 ## Setup
 
@@ -35,6 +35,10 @@ pnpm run:all
 | 08 | `08_governance_outcomes.ts` | HTTP 202 approval-required (+ polling); 403 policy deny; 429 rate-limit with Retry-After |
 | 09 | `09_path_attribution.ts` | Workload, project, account, customer, and label attribution; per-call override; proxy-URL encoding |
 | 10 | `10_routing_modes.ts` | Path-prefix routing; `X-MVGC-Target-Host` explicit override; Azure graceful skip |
+| 11 | `11_gemini_explicit.ts` | `AiGatewayClient.execute({provider: "gemini"})` explicit mode; OpenAI-shaped tool definition translated and called |
+| 12 | `12_gemini_sdk.ts` | `genaiClient()` from `@axemere/gateway-google` as a drop-in for `@google/genai`; single generation; multi-turn chat |
+| 13 | `13_cohere_sdk.ts` | Raw `fetch` + `aiGatewayHeaders()` to Cohere's `/v2/chat`; single chat; multi-turn |
+| 14 | `14_openai_compat_providers.ts` | Generic explicit + proxy mode pattern covering any openai_compat provider (deepseek, mistral, xai, etc.) |
 
 ## Environment variables
 

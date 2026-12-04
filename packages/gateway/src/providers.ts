@@ -37,6 +37,11 @@ export const PROVIDER_ROUTES: Record<string, ProviderRoute> = {
     bedrock:      { host: "bedrock-runtime.us-east-1.amazonaws.com",  path: "",                                        format: "openai" },
     vertex:       { host: "us-central1-aiplatform.googleapis.com",    path: "",                                        format: "openai" },
     // azure_openai has no static host — the registry gives only HostSuffixes,
-    // so callers must supply target_host explicitly.
-    azure_openai: { host: "",                                         path: "/v1/chat/completions",                    format: "openai" },
+    // so callers must supply target_host explicitly. Path is Azure's own
+    // REST shape, not the generic OpenAI-compatible path: the deployment
+    // name goes in the path and api-version is a required query parameter
+    // the azure_openai connector never adds itself
+    // (internal/connectors/azure_openai/connector.go just concatenates
+    // host+TargetPath verbatim, no rewriting).
+    azure_openai: { host: "",                                         path: "/openai/deployments/{model}/chat/completions?api-version=2024-12-01-preview", format: "openai" },
 };

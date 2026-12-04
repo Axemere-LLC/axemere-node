@@ -10,7 +10,18 @@ import { AIMessageChunk } from "@langchain/core/messages";
 import type { ChatResult } from "@langchain/core/outputs";
 import { ChatGenerationChunk } from "@langchain/core/outputs";
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
-import { AiGatewayConfig, GatewayError, PolicyDeniedError, PROVIDER_ROUTES } from "@axemere/gateway";
+import type { BindToolsInput } from "@langchain/core/language_models/chat_models";
+import type { BaseLanguageModelInput } from "@langchain/core/language_models/base";
+import type { Runnable } from "@langchain/core/runnables";
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling";
+import {
+    AiGatewayConfig,
+    GatewayError,
+    PolicyDeniedError,
+    PROVIDER_ROUTES,
+    translateAnthropicTools,
+    translateGeminiTools,
+} from "@axemere/gateway";
 import { openaiClient } from "@axemere/gateway-openai";
 import { anthropicClient } from "@axemere/gateway-anthropic";
 
@@ -209,13 +220,26 @@ function parseAnthropicBody(body: Record<string, unknown>): AIMessage {
 }
 
 function parseGeminiBody(body: Record<string, unknown>): AIMessage {
+    type GeminiPart = { text?: string; functionCall?: { id?: string; name?: string; args?: Record<string, unknown> } };
     const candidates = (body["candidates"] as
-        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | Array<{ content?: { parts?: GeminiPart[] } }>
         | undefined) ?? [];
     if (!candidates.length) return new AIMessage({ content: "" });
     const parts = candidates[0].content?.parts ?? [];
     const text = parts.map((p) => p.text ?? "").join("");
-    return new AIMessage({ content: text });
+
+    const toolCalls = parts
+        .filter((p) => p.functionCall)
+        .map((p) => ({
+            id: p.functionCall?.id ?? `call_${crypto.randomUUID()}`,
+            name: p.functionCall?.name ?? "",
+            args: p.functionCall?.args ?? {},
+            type: "tool_call" as const,
+        }));
+
+    return toolCalls.length > 0
+        ? new AIMessage({ content: text, tool_calls: toolCalls })
+        : new AIMessage({ content: text });
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +334,22 @@ export class ChatAiGateway extends BaseChatModel {
         return "axemere-gateway";
     }
 
+    /**
+     * Return a copy of this model with the given tools bound.
+     *
+     * Always produces OpenAI-shaped tool dicts — _buildActionRequest
+     * translates into whatever shape this.provider actually needs
+     * (Anthropic, Gemini, or passthrough for OpenAI-compatible providers),
+     * the same single translation path AiGatewayClient uses.
+     */
+    bindTools(
+        tools: BindToolsInput[],
+        kwargs?: Record<string, unknown>,
+    ): Runnable<BaseLanguageModelInput, AIMessageChunk, this["ParsedCallOptions"]> {
+        const formattedTools = tools.map((t) => convertToOpenAITool(t));
+        return this.bind({ tools: formattedTools, ...kwargs } as Partial<this["ParsedCallOptions"]>);
+    }
+
     private _getConfig(): AiGatewayConfig {
         return this._config ?? new AiGatewayConfig();
     }
@@ -349,7 +389,14 @@ export class ChatAiGateway extends BaseChatModel {
             };
             if (system) params["system"] = system;
             if (this.temperature !== undefined) params["temperature"] = this.temperature;
-            if (tools?.length) params["tools"] = tools;
+            if (tools?.length) {
+                // bindTools() always produces OpenAI-shaped dicts; translate
+                // into Anthropic's native custom-tool shape the same way
+                // AiGatewayClient does, so this wrapper and the raw client
+                // behave identically. Idempotent — already-native tool
+                // blocks pass through unchanged.
+                params["tools"] = translateAnthropicTools(tools);
+            }
         } else {
             // gemini
             const { systemInstruction, contents, generationConfig } = messagesToGemini(
@@ -359,6 +406,13 @@ export class ChatAiGateway extends BaseChatModel {
             );
             params = { contents, generationConfig };
             if (systemInstruction) params["systemInstruction"] = systemInstruction;
+            if (tools?.length) {
+                // Previously missing entirely: tools was never added to
+                // params for Gemini, so a tool bound via bindTools() never
+                // reached the model. See the anthropic branch above for why
+                // translation happens here rather than in bindTools() itself.
+                params["tools"] = translateGeminiTools(tools);
+            }
         }
 
         if (stream) params["stream"] = true;
@@ -396,11 +450,12 @@ export class ChatAiGateway extends BaseChatModel {
 
     async _generate(
         messages: BaseMessage[],
-        _options: this["ParsedCallOptions"],
+        options: this["ParsedCallOptions"],
         _runManager?: CallbackManagerForLLMRun,
     ): Promise<ChatResult> {
         const cfg = this._getConfig();
-        const actionRequest = this._buildActionRequest(messages, cfg, false);
+        const boundTools = (options as Record<string, unknown>)["tools"] as WireMessage[] | undefined;
+        const actionRequest = this._buildActionRequest(messages, cfg, false, boundTools);
 
         let response: Response;
         try {
@@ -483,12 +538,13 @@ export class ChatAiGateway extends BaseChatModel {
 
     async *_stream(
         messages: BaseMessage[],
-        _options: this["ParsedCallOptions"],
+        options: this["ParsedCallOptions"],
         runManager?: CallbackManagerForLLMRun,
     ): AsyncGenerator<ChatGenerationChunk> {
         const cfg = this._getConfig();
         const route = PROVIDER_ROUTES[this.provider];
-        const actionRequest = this._buildActionRequest(messages, cfg, true);
+        const boundTools = (options as Record<string, unknown>)["tools"] as WireMessage[] | undefined;
+        const actionRequest = this._buildActionRequest(messages, cfg, true, boundTools);
 
         let response: Response;
         try {

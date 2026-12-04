@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { uuidv7 } from "uuidv7";
 import { AiGatewayConfig } from "./config";
-import { ExecuteParams, ExecuteResponse, StreamChunk, Metering } from "./types";
+import { ExecuteParams, ExecuteResponse, Message, StreamChunk, Metering, ToolCall } from "./types";
 import { GatewayError, PolicyDeniedError, QuotaExceededError, GatewayTimeoutError } from "./errors";
 import { PROVIDER_ROUTES } from "./providers";
 
@@ -123,12 +124,19 @@ export class AiGatewayClient {
             ...extra_params
         } = params;
 
-        const provider_params: Record<string, unknown> = {
-            model,
-            messages,
-            max_tokens: (extra_params["max_tokens"] as number | undefined) ?? 256,
-            ...extra_params,
-        };
+        let provider_params: Record<string, unknown>;
+        if (route.format === "anthropic") {
+            provider_params = buildAnthropicParams(model, messages, extra_params);
+        } else if (route.format === "gemini") {
+            provider_params = buildGeminiParams(messages, extra_params);
+        } else {
+            provider_params = {
+                model,
+                messages,
+                max_tokens: (extra_params["max_tokens"] as number | undefined) ?? 256,
+                ...extra_params,
+            };
+        }
 
         if (stream) {
             provider_params["stream"] = true;
@@ -214,6 +222,209 @@ export class AiGatewayClient {
     }
 }
 
+// Anthropic's Messages API rejects a "system"-role entry inside `messages` —
+// it requires the system prompt lifted out into a separate top-level `system`
+// field — and requires `max_tokens` to be present at all.
+function buildAnthropicParams(
+    model: string,
+    messages: Message[],
+    extra: Record<string, unknown>,
+): Record<string, unknown> {
+    const nonSystemMessages = messages.filter((m) => m.role !== "system");
+    const systemMessage = messages.find((m) => m.role === "system");
+
+    const params: Record<string, unknown> = {
+        model,
+        messages: nonSystemMessages,
+        max_tokens: (extra["max_tokens"] as number | undefined) ?? 256,
+        ...extra,
+    };
+    if (systemMessage && params["system"] === undefined) {
+        params["system"] = systemMessage.content;
+    }
+    if (params["tools"] !== undefined) {
+        params["tools"] = translateAnthropicTools(params["tools"]);
+    }
+    if (params["tool_choice"] !== undefined) {
+        params["tool_choice"] = translateAnthropicToolChoice(params["tool_choice"]);
+    }
+    return params;
+}
+
+// Converts OpenAI-shaped function tools into Anthropic's custom-tool shape.
+// Anthropic's "type" field is a discriminator for its own built-in tools
+// (bash_20250124, web_search_20250305, etc.) plus "custom" — it has no
+// "type": "function" convention, and its schema field is "input_schema",
+// not "parameters". A caller sending OpenAI-shaped tools gets a hard 400
+// from Anthropic's real API today. Native Anthropic tool blocks (anything
+// without "type": "function") pass through unchanged, so callers who
+// already speak Anthropic's format directly aren't double-converted.
+//
+// Exported so @axemere/gateway-langchain can apply the identical
+// translation instead of maintaining its own copy.
+export function translateAnthropicTools(tools: unknown): unknown {
+    if (!Array.isArray(tools)) return tools;
+
+    return tools.map((tool) => {
+        if (!tool || typeof tool !== "object") return tool;
+        const t = tool as Record<string, unknown>;
+        const fn = t["function"];
+        if (t["type"] !== "function" || !fn || typeof fn !== "object") return tool;
+
+        const fnObj = fn as Record<string, unknown>;
+        const entry: Record<string, unknown> = { name: fnObj["name"] ?? "" };
+        if ("description" in fnObj) entry["description"] = fnObj["description"];
+        if ("parameters" in fnObj) entry["input_schema"] = fnObj["parameters"];
+        return entry;
+    });
+}
+
+// Converts OpenAI-shaped tool_choice into Anthropic's shape. OpenAI: "auto"
+// | "required" | "none" | {type:"function",function:{name}}. Anthropic:
+// {type:"auto"} | {type:"any"} | {type:"none"} | {type:"tool",name}. A
+// value already shaped like Anthropic's (no "function" key) passes through
+// unchanged.
+//
+// "auto", "required", and forcing a specific tool are live-verified:
+// Anthropic returns the expected tool_use behavior for each. "none" is
+// syntactically accepted by Anthropic's API (no error) but, in testing, did
+// NOT suppress tool use the way OpenAI's "none" does — the model still
+// called the tool. That looks like a real semantic difference on
+// Anthropic's side (it may not support true tool suppression while tools
+// are listed), not a bug in this translation, but treat "none" as
+// best-effort until confirmed further.
+function translateAnthropicToolChoice(choice: unknown): unknown {
+    if (choice === "auto") return { type: "auto" };
+    if (choice === "required") return { type: "any" };
+    if (choice === "none") return { type: "none" };
+    if (choice && typeof choice === "object") {
+        const c = choice as Record<string, unknown>;
+        if (c["type"] === "function" && c["function"] && typeof c["function"] === "object") {
+            const fn = c["function"] as Record<string, unknown>;
+            if ("name" in fn) return { type: "tool", name: fn["name"] };
+        }
+    }
+    return choice;
+}
+
+// Converts OpenAI-shaped tool_choice into Gemini's toolConfig shape. Gemini's
+// real API has no top-level tool_choice field at all — sending one gets a
+// flat 400 ("Unknown name \"tool_choice\": Cannot find field."). Tool-use
+// steering lives at toolConfig.functionCallingConfig.mode (AUTO | ANY |
+// NONE), plus allowedFunctionNames to force a specific tool. The caller is
+// responsible for moving the key from "tool_choice" to "toolConfig" in the
+// outgoing params — this only translates the value. Live-verified: all four
+// shapes below produce the expected behavior, including "none" genuinely
+// suppressing tool use (unlike Anthropic's tool_choice="none", which
+// doesn't).
+function translateGeminiToolChoice(choice: unknown): unknown {
+    if (choice === "auto") return { functionCallingConfig: { mode: "AUTO" } };
+    if (choice === "required") return { functionCallingConfig: { mode: "ANY" } };
+    if (choice === "none") return { functionCallingConfig: { mode: "NONE" } };
+    if (choice && typeof choice === "object") {
+        const c = choice as Record<string, unknown>;
+        if (c["type"] === "function" && c["function"] && typeof c["function"] === "object") {
+            const fn = c["function"] as Record<string, unknown>;
+            if ("name" in fn) {
+                return {
+                    functionCallingConfig: { mode: "ANY", allowedFunctionNames: [fn["name"]] },
+                };
+            }
+        }
+    }
+    return choice;
+}
+
+// Gemini's generateContent API has no "messages" field at all — only
+// "contents" (role "model" instead of "assistant", each turn's text wrapped
+// in a "parts" array) — and rejects unrecognized top-level fields, so
+// temperature/max_tokens must be nested under "generationConfig" instead of
+// landing at the top level the way every other provider accepts them.
+function buildGeminiParams(
+    messages: Message[],
+    extra: Record<string, unknown>,
+): Record<string, unknown> {
+    const contents = messages.map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content }],
+    }));
+
+    const { temperature, max_tokens, ...rest } = extra;
+    const params: Record<string, unknown> = { contents, ...rest };
+
+    const generationConfig: Record<string, unknown> = {};
+    if (temperature !== undefined) generationConfig["temperature"] = temperature;
+    if (max_tokens !== undefined) generationConfig["maxOutputTokens"] = max_tokens;
+    if (Object.keys(generationConfig).length > 0) {
+        params["generationConfig"] = generationConfig;
+    }
+    if (params["tools"] !== undefined) {
+        params["tools"] = translateGeminiTools(params["tools"]);
+    }
+    if (params["tool_choice"] !== undefined) {
+        const toolChoice = params["tool_choice"];
+        delete params["tool_choice"];
+        params["toolConfig"] = translateGeminiToolChoice(toolChoice);
+    }
+    return params;
+}
+
+// Recursively strips JSON Schema fields Gemini's API rejects (e.g. additionalProperties, strict).
+function stripUnsupportedSchemaFields(schema: unknown): unknown {
+    if (Array.isArray(schema)) {
+        return schema.map(stripUnsupportedSchemaFields);
+    }
+    if (schema && typeof schema === "object") {
+        const result: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+            if (key === "additionalProperties" || key === "strict") continue;
+            result[key] = stripUnsupportedSchemaFields(value);
+        }
+        return result;
+    }
+    return schema;
+}
+
+// Converts OpenAI-shaped function tools into Gemini's functionDeclarations shape.
+// Native Gemini tool blocks (already containing "functionDeclarations") pass
+// through unchanged, so callers who already speak Gemini's format directly
+// aren't double-converted.
+//
+// Exported so @axemere/gateway-langchain can apply the identical
+// translation instead of maintaining its own copy.
+export function translateGeminiTools(tools: unknown): unknown {
+    if (!Array.isArray(tools)) return tools;
+
+    const declarations: Record<string, unknown>[] = [];
+    const passthrough: unknown[] = [];
+
+    for (const tool of tools) {
+        if (!tool || typeof tool !== "object" || "functionDeclarations" in tool) {
+            passthrough.push(tool);
+            continue;
+        }
+        const t = tool as Record<string, unknown>;
+        const fn = t["function"];
+        if (t["type"] !== "function" || !fn || typeof fn !== "object") {
+            passthrough.push(tool);
+            continue;
+        }
+        const fnObj = fn as Record<string, unknown>;
+        const declaration: Record<string, unknown> = { name: fnObj["name"] ?? "" };
+        if ("description" in fnObj) declaration["description"] = fnObj["description"];
+        if ("parameters" in fnObj) {
+            declaration["parameters"] = stripUnsupportedSchemaFields(fnObj["parameters"]);
+        }
+        declarations.push(declaration);
+    }
+
+    const result: unknown[] = [...passthrough];
+    if (declarations.length > 0) {
+        result.push({ functionDeclarations: declarations });
+    }
+    return result;
+}
+
 async function parseResponse(response: Response, provider: string): Promise<ExecuteResponse> {
     let data: unknown;
     try {
@@ -274,6 +485,26 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
             const textBlocks =
                 contentArr?.filter((b) => b.type === "text").map((b) => b.text ?? "") ?? [];
             content = textBlocks.join("");
+        } else if (provider === "gemini" || provider === "google") {
+            // Gemini: candidates[0].content.parts[].text, concatenated.
+            const candidates = providerBody["candidates"] as
+                | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+                | undefined;
+            const parts = candidates?.[0]?.content?.parts ?? [];
+            content = parts.map((p) => p.text ?? "").join("");
+        } else if (provider === "cohere") {
+            // Cohere's v2 /v2/chat has no "choices" array at all — message
+            // sits at the top level, and its content is an array of blocks
+            // (like Anthropic), not a plain string like OpenAI. Fixture-
+            // verified against mvgc's own captured response
+            // (internal/connectors/cohere/testdata/chat_plain.json); the
+            // connector is pure passthrough, so this is exactly what callers
+            // receive.
+            const message = providerBody["message"] as
+                | { content?: Array<{ type?: string; text?: string }> }
+                | undefined;
+            const blocks = message?.content ?? [];
+            content = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
         } else {
             // OpenAI-compatible format
             const choices = providerBody["choices"] as
@@ -291,7 +522,72 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
         model:            String((providerBody?.["model"]) ?? (obj["model"]) ?? ""),
         record_hash:      typeof obj["record_hash"] === "string" ? obj["record_hash"] : undefined,
         provider_response: providerBody,
+        tool_calls:        extractToolCalls(providerBody, provider),
     };
+}
+
+function extractToolCalls(providerBody: Record<string, unknown> | undefined, provider: string): ToolCall[] {
+    if (!providerBody) return [];
+
+    if (provider === "anthropic") {
+        const contentArr = providerBody["content"] as
+            | Array<{ type?: string; id?: string; name?: string; input?: unknown }>
+            | undefined;
+        return (contentArr ?? [])
+            .filter((b) => b.type === "tool_use")
+            .map((b) => ({
+                id: b.id ?? "",
+                name: b.name ?? "",
+                arguments: JSON.stringify(b.input ?? {}),
+            }));
+    }
+
+    if (provider === "gemini" || provider === "google") {
+        const candidates = providerBody["candidates"] as
+            | Array<{ content?: { parts?: Array<{ functionCall?: { id?: string; name?: string; args?: unknown } }> } }>
+            | undefined;
+        const parts = candidates?.[0]?.content?.parts ?? [];
+        return parts
+            .filter((p) => p.functionCall)
+            .map((p) => ({
+                id: p.functionCall?.id || `call_${randomId()}`,
+                name: p.functionCall?.name ?? "",
+                arguments: JSON.stringify(p.functionCall?.args ?? {}),
+            }));
+    }
+
+    if (provider === "cohere") {
+        // NOT fixture-verified (no live Cohere credential was available to
+        // capture a real tool-calling response) — based on Cohere's
+        // documented v2 API, which deliberately mirrors OpenAI's tool_calls
+        // shape at message.tool_calls[]. Re-verify against a live response
+        // if this ever becomes available; see axemere-sdks#11 Group C.
+        const message = providerBody["message"] as
+            | { tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> }
+            | undefined;
+        const rawCalls = message?.tool_calls ?? [];
+        return rawCalls.map((c) => ({
+            id: c.id ?? "",
+            name: c.function?.name ?? "",
+            arguments: c.function?.arguments ?? "",
+        }));
+    }
+
+    const choices = providerBody["choices"] as
+        | Array<{ message?: { tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>
+        | undefined;
+    const rawCalls = choices?.[0]?.message?.tool_calls ?? [];
+    return rawCalls.map((c) => ({
+        id: c.id ?? "",
+        name: c.function?.name ?? "",
+        arguments: c.function?.arguments ?? "",
+    }));
+}
+
+// Generates an id for a Gemini functionCall that didn't supply one, so every
+// tool call has a stable id regardless of provider.
+function randomId(): string {
+    return randomUUID().replace(/-/g, "");
 }
 
 function parseStreamResponse(response: Response, provider: string): AsyncIterable<StreamChunk> {

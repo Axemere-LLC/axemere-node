@@ -9,7 +9,7 @@
  *   2. X-MVGC-Target-Host header — explicit override, works for any host
  *      (raw fetch with X-MVGC-Target-Host: api.openai.com)
  *   3. Azure OpenAI — customer-specific hostname, no static path-prefix
- *      (cfg.proxyUrl("azure_openai") + X-MVGC-Target-Host from AXEMERE_AZURE_ENDPOINT)
+ *      (azureOpenAIClient() + X-MVGC-Target-Host from AXEMERE_AZURE_ENDPOINT)
  *
  * Provider path-prefix support matrix:
  *   openai     → /proxy/openai/      → api.openai.com
@@ -34,6 +34,7 @@
 import dotenv from "dotenv";
 import OpenAI from "openai";
 import { AiGatewayConfig } from "@axemere/gateway";
+import { azureOpenAIClient } from "@axemere/gateway-openai";
 
 // ---------------------------------------------------------------------------
 // Mode 1: Path-prefix routing (/proxy/{provider}/)
@@ -124,50 +125,26 @@ async function demoAzure(cfg: AiGatewayConfig): Promise<void> {
     console.log(`Azure endpoint: ${azureEndpoint}  Deployment: ${deployment}`);
     console.log(`Setting X-MVGC-Target-Host: ${azureEndpoint}`);
 
-    // Azure uses customer-specific hostnames — no single static path-prefix exists.
-    // We use cfg.proxyUrl("azure_openai") to build the gateway URL, then add
-    // X-MVGC-Target-Host so the gateway knows where to forward the request.
-    //
-    // In a production integration, the Azure OpenAI SDK TypeScript client would be
-    // configured with baseURL = cfg.proxyUrl("azure_openai") + azure_endpoint header.
-    const proxyUrl = cfg.proxyUrl("azure_openai");
-    const url = `${proxyUrl}openai/deployments/${deployment}/chat/completions?api-version=2024-02-01`;
-    console.log(`POST ${url}`);
-
-    const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-MVGC-Workload-ID": cfg.workload_id,
-        "X-MVGC-Target-Host": azureEndpoint,
-    };
-    if (cfg.gateway_token) headers["Authorization"] = `Bearer ${cfg.gateway_token}`;
+    // Azure uses customer-specific hostnames — no single static path-prefix
+    // exists, so /proxy/azure_openai/ is NOT a supported routing prefix (the
+    // gateway returns a 400 directing callers here instead). azureOpenAIClient()
+    // hits the gateway's bare URL and lets the official AzureOpenAI SDK build
+    // the deployment/api-version path itself, with X-MVGC-Target-Host telling
+    // the gateway where to actually forward the request.
+    const client = azureOpenAIClient(cfg, azureEndpoint);
 
     try {
-        const response = await fetch(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                messages: [{ role: "user", content: "Say 'Azure routing works' in one sentence." }],
-                max_tokens: 64,
-            }),
+        const response = await client.chat.completions.create({
+            model: deployment,
+            max_tokens: 64,
+            messages: [{ role: "user", content: "Say 'Azure routing works' in one sentence." }],
         });
-
-        if (response.ok) {
-            const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-            console.log(`Response: ${data.choices?.[0]?.message?.content ?? "[no content]"}`);
-        } else {
-            const text = await response.text();
-            // A 403 credential-not-found is expected if Azure isn't configured in the gateway.
-            if (response.status === 403 && text.toLowerCase().includes("credential")) {
-                console.log("Azure credential not configured in this gateway — skipping.");
-                console.log("Add an Azure credential to the gateway to enable this section.");
-            } else {
-                console.log(`HTTP ${response.status}: ${text.slice(0, 200)}`);
-            }
-        }
+        console.log(`Response: ${response.choices[0].message.content}`);
     } catch (err) {
         const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
         if (msg.includes("credential") || msg.includes("credential not found")) {
             console.log("Azure credential not configured in this gateway — skipping.");
+            console.log("Add an Azure credential to the gateway to enable this section.");
         } else {
             throw err;
         }

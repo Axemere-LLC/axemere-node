@@ -29,7 +29,7 @@ const EXPECTED_ROUTES: Record<string, [string, string, string]> = {
     stepfun:      ["api.stepfun.com", "/v1/chat/completions", "openai"],
     bedrock:      ["bedrock-runtime.us-east-1.amazonaws.com", "", "openai"],
     vertex:       ["us-central1-aiplatform.googleapis.com", "", "openai"],
-    azure_openai: ["", "/v1/chat/completions", "openai"],
+    azure_openai: ["", "/openai/deployments/{model}/chat/completions?api-version=2024-12-01-preview", "openai"],
 };
 
 describe("PROVIDER_ROUTES", () => {

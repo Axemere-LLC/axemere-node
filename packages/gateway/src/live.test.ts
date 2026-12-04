@@ -11,7 +11,7 @@
  * AXEMERE_GATEWAY_URL is set.
  */
 
-import { AiGatewayClient, AiGatewayConfig, GatewayError } from "./index";
+import { AiGatewayClient, AiGatewayConfig, GatewayError, PolicyDeniedError } from "./index";
 
 const GATEWAY_TOKEN = process.env["AXEMERE_GATEWAY_TOKEN"];
 const GATEWAY_URL = process.env["AXEMERE_GATEWAY_URL"] ?? "https://us.gw.axemere.ai";
@@ -43,6 +43,192 @@ describeLive("Live: basic completion", () => {
         expect(result.record_id).toBeTruthy();
         expect(result.metering).toBeDefined();
         expect(result.metering.tokens_out).toBeGreaterThan(0);
+    }, 30000);
+});
+
+describeLive("Live: basic completion across providers", () => {
+    // Exercises providers beyond Anthropic — the request/response shaping
+    // fixed in axemere-sdks#14 (Gemini's "contents" shape, Anthropic's
+    // system-message split) and axemere-sdks#12 (Gemini content extraction)
+    // only matter once something actually calls those providers live;
+    // Anthropic alone doesn't catch provider-specific shaping bugs since it
+    // was already correct before those fixes landed.
+    const cases: Array<{ provider: string; model: string; maxTokens: number; targetHost?: string }> = [
+        { provider: "openai", model: "gpt-4o-mini", maxTokens: 10 },
+        // gemini-3.8-flash spends part of its token budget on invisible
+        // "thinking" tokens before producing visible output; 10 is consumed
+        // entirely by thinking, leaving nothing for the actual reply.
+        { provider: "gemini", model: "gemini-3.8-flash", maxTokens: 200 },
+        { provider: "cohere", model: "command-a-03-2025", maxTokens: 10 },
+        // azure_openai has no static host and no gateway-side path rewriting
+        // (internal/connectors/azure_openai/connector.go just concatenates
+        // host+TargetPath verbatim) — this is the one case that exercises
+        // PROVIDER_ROUTES' Azure-specific deployment path, not just a bare
+        // model name in a generic path.
+        { provider: "azure_openai", model: "gpt-4o", maxTokens: 10, targetHost: "mvgc-provider-testing.openai.azure.com" },
+    ];
+
+    for (const { provider, model, maxTokens, targetHost } of cases) {
+        it(`returns non-empty content for provider=${provider}`, async () => {
+            const client = makeClient();
+            try {
+                const result = await client.execute({
+                    provider,
+                    model,
+                    target_host: targetHost,
+                    messages: [{ role: "user", content: "Reply with the single word: pong" }],
+                    max_tokens: maxTokens,
+                });
+                expect(result.content).toBeTruthy();
+                expect(result.record_id).toBeTruthy();
+            } catch (err) {
+                // This gateway test account only has a BYOK/OAuth credential
+                // configured for Anthropic; providers it has no credential
+                // for fail policy evaluation before the request ever reaches
+                // the upstream provider. That's an account-configuration gap,
+                // not a code regression — skip rather than fail. A real
+                // request/response shaping bug would surface as a different
+                // error (an upstream 4xx) once a credential is configured.
+                if (err instanceof PolicyDeniedError && err.reason.includes("credential")) {
+                    console.warn(`skipping ${provider}: no credential configured — ${err.reason}`);
+                    return;
+                }
+                throw err;
+            }
+        }, 30000);
+    }
+});
+
+describeLive("Live: bedrock/vertex tool calls", () => {
+    // These previously failed on every request, tools or not, due to
+    // mvgc#633 (neither connector built its upstream request from the
+    // explicit action API's params at all). Fixed and independently
+    // re-verified live; this pins the fix against a regression.
+    const tools = [{
+        type: "function",
+        function: {
+            name: "get_weather",
+            description: "Get the current weather for a location",
+            parameters: {
+                type: "object",
+                properties: { location: { type: "string", description: "City name" } },
+                required: ["location"],
+            },
+        },
+    }];
+
+    const cases: Array<{ provider: string; model: string; plainMaxTokens: number }> = [
+        { provider: "bedrock", model: "us.anthropic.claude-haiku-4-5-20251001-v1:0", plainMaxTokens: 10 },
+        // gemini-3.8-flash spends part of its token budget on invisible
+        // "thinking" tokens before producing visible output; 10 is consumed
+        // entirely by thinking, leaving nothing for the actual reply.
+        { provider: "vertex", model: "gemini-3.8-flash", plainMaxTokens: 200 },
+    ];
+
+    for (const { provider, model, plainMaxTokens } of cases) {
+        it(`${provider}: returns non-empty content (plain)`, async () => {
+            const client = makeClient();
+            const result = await client.execute({
+                provider,
+                model,
+                messages: [{ role: "user", content: "Reply with the single word: pong" }],
+                max_tokens: plainMaxTokens,
+            });
+            expect(result.content).toBeTruthy();
+        }, 30000);
+
+        it(`${provider}: returns structured tool_calls`, async () => {
+            const client = makeClient();
+            const result = await client.execute({
+                provider,
+                model,
+                messages: [{ role: "user", content: "What is the weather in Boston?" }],
+                max_tokens: 200,
+                tools,
+            });
+            expect(result.tool_calls).toHaveLength(1);
+            expect(result.tool_calls[0].name).toBe("get_weather");
+        }, 30000);
+    }
+});
+
+describeLive("Live: Anthropic tool-definition translation", () => {
+    // Anthropic's real API rejects OpenAI-shaped tools outright with a 400
+    // ("Input tag 'function' ... does not match any of the expected
+    // tags"). This pins the fix: an OpenAI-shaped tool definition and a
+    // tool_choice="required" both get translated into Anthropic's native
+    // shape, and the model actually calls the tool.
+    it("translates tools/tool_choice and gets a real tool call back", async () => {
+        const client = makeClient();
+        const result = await client.execute({
+            provider: PROVIDER,
+            model: MODEL,
+            messages: [{ role: "user", content: "What is the weather in Boston?" }],
+            max_tokens: 200,
+            tools: [{
+                type: "function",
+                function: {
+                    name: "get_weather",
+                    description: "Get the current weather for a location",
+                    parameters: {
+                        type: "object",
+                        properties: { location: { type: "string", description: "City name" } },
+                        required: ["location"],
+                    },
+                },
+            }],
+            tool_choice: "required",
+        });
+        expect(result.tool_calls).toHaveLength(1);
+        expect(result.tool_calls[0].name).toBe("get_weather");
+    }, 30000);
+});
+
+describeLive("Live: Gemini tool_choice translation", () => {
+    // Gemini's real API rejects a top-level tool_choice field outright with
+    // a 400 ("Unknown name \"tool_choice\": Cannot find field."). This pins
+    // the fix: tool_choice is moved into toolConfig.functionCallingConfig,
+    // and "none" genuinely suppresses tool use (unlike Anthropic's
+    // tool_choice="none", which doesn't).
+    const weatherTool = {
+        type: "function",
+        function: {
+            name: "get_weather",
+            description: "Get the current weather for a location",
+            parameters: {
+                type: "object",
+                properties: { location: { type: "string", description: "City name" } },
+                required: ["location"],
+            },
+        },
+    };
+
+    it("none suppresses tool use", async () => {
+        const client = makeClient();
+        const result = await client.execute({
+            provider: "gemini",
+            model: "gemini-3.8-flash",
+            messages: [{ role: "user", content: "What is the weather in Boston?" }],
+            max_tokens: 200,
+            tools: [weatherTool],
+            tool_choice: "none",
+        });
+        expect(result.tool_calls).toHaveLength(0);
+        expect(result.content).toBeTruthy();
+    }, 30000);
+
+    it("required forces tool use", async () => {
+        const client = makeClient();
+        const result = await client.execute({
+            provider: "gemini",
+            model: "gemini-3.8-flash",
+            messages: [{ role: "user", content: "What is the weather in Boston?" }],
+            max_tokens: 200,
+            tools: [weatherTool],
+            tool_choice: "required",
+        });
+        expect(result.tool_calls).toHaveLength(1);
+        expect(result.tool_calls[0].name).toBe("get_weather");
     }, 30000);
 });
 

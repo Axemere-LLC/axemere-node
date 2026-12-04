@@ -1,0 +1,38 @@
+{
+  "name": "@axemere/gateway-examples",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Runnable examples for the Axemere AI Gateway TypeScript SDK",
+  "scripts": {
+    "run:01": "ts-node 01_basic_chat.ts",
+    "run:02": "ts-node 02_openai_sdk.ts",
+    "run:03": "ts-node 03_anthropic_sdk.ts",
+    "run:04": "ts-node 04_multi_provider.ts",
+    "run:05": "ts-node 05_streaming.ts",
+    "run:06": "ts-node 06_proxy_mode.ts",
+    "run:07": "ts-node 07_delegation.ts",
+    "run:08": "ts-node 08_governance_outcomes.ts",
+    "run:09": "ts-node 09_path_attribution.ts",
+    "run:10": "ts-node 10_routing_modes.ts",
+    "run:11": "ts-node 11_gemini_explicit.ts",
+    "run:12": "ts-node 12_gemini_sdk.ts",
+    "run:13": "ts-node 13_cohere_sdk.ts",
+    "run:14": "ts-node 14_openai_compat_providers.ts",
+    "run:all": "ts-node run_all.ts"
+  },
+  "dependencies": {
+    "@axemere/gateway": "workspace:*",
+    "@axemere/gateway-openai": "workspace:*",
+    "@axemere/gateway-anthropic": "workspace:*",
+    "@axemere/gateway-google": "workspace:*",
+    "openai": "^4.104.0",
+    "@anthropic-ai/sdk": "^0.36.0",
+    "@google/genai": "^3.7.0"
+  },
+  "devDependencies": {
+    "dotenv": "^16.4.5",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.0",
+    "@types/node": "^20.0.0"
+  }
+}

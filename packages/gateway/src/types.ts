@@ -26,6 +26,19 @@ export interface Metering {
     cost_breakdown?: CostBreakdownItem[];
 }
 
+/**
+ * A single tool/function call requested by the model, normalized across providers.
+ *
+ * `arguments` is always a JSON-encoded string (matching OpenAI's own
+ * `function.arguments` convention), regardless of the source provider's
+ * native shape.
+ */
+export interface ToolCall {
+    id: string;
+    name: string;
+    arguments: string;
+}
+
 export interface ExecuteResponse {
     content: string;
     record_id: string;
@@ -34,6 +47,7 @@ export interface ExecuteResponse {
     model: string;
     record_hash?: string;
     provider_response?: unknown;
+    tool_calls: ToolCall[];
 }
 
 export interface StreamChunk {

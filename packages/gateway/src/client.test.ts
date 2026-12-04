@@ -196,6 +196,763 @@ describe("AiGatewayClient — successful response (Anthropic)", () => {
     });
 });
 
+describe("AiGatewayClient — successful response (Anthropic, multiple text blocks)", () => {
+    it("concatenates every text block instead of reading only the first", async () => {
+        // Reproduces axemere-sdks#13's root cause in Node (already handled
+        // correctly here — this pins the behavior with a direct test, since
+        // nothing previously exercised a multi-block response).
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_multi",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        content: [
+                            { type: "thinking", thinking: "reasoning..." },
+                            { type: "text", text: "a" },
+                            { type: "text", text: "b" },
+                        ],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "anthropic",
+            model: "claude-3-5-sonnet-20241022",
+        });
+
+        expect(res.content).toBe("ab");
+    });
+});
+
+describe("AiGatewayClient — successful response (Gemini)", () => {
+    it("extracts content from Gemini candidates[].content.parts[]", async () => {
+        // Reproduces axemere-sdks#12: there was no Gemini branch at all, so
+        // this silently returned "" instead of throwing or parsing.
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_gem",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        candidates: [
+                            { content: { parts: [{ text: "Hello " }, { text: "from Gemini" }] } },
+                        ],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "gemini",
+            model: "gemini-1.5-pro",
+        });
+
+        expect(res.content).toBe("Hello from Gemini");
+    });
+
+    it("also matches provider \"google\" (an alias for the same route)", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_gem_google",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: { candidates: [{ content: { parts: [{ text: "hi" }] } }] },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "google",
+            model: "gemini-1.5-pro",
+        });
+
+        expect(res.content).toBe("hi");
+    });
+});
+
+describe("AiGatewayClient — successful response (Cohere)", () => {
+    it("extracts content from message.content[] (fixture-verified against mvgc's captured response)", async () => {
+        // Fixture-verified: this is mvgc's own captured response
+        // (internal/connectors/cohere/testdata/chat_plain.json). Cohere's
+        // v2 /v2/chat has NO "choices" array — message sits at the top
+        // level, and its content is an array of blocks (like Anthropic),
+        // not a plain string like OpenAI. Before this fix, cohere was
+        // treated as OpenAI-shape for response parsing, so this silently
+        // returned "".
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_cohere",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        id: "7f657b27-0a03-4b3a-bd46-a43359a8d0a7",
+                        message: {
+                            role: "assistant",
+                            content: [{ type: "text", text: "Hello there, human!" }],
+                        },
+                        finish_reason: "COMPLETE",
+                        usage: {
+                            billed_units: { input_tokens: 7, output_tokens: 5 },
+                            tokens: { input_tokens: 208, output_tokens: 6 },
+                        },
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "cohere",
+            model: "command-r",
+        });
+
+        expect(res.content).toBe("Hello there, human!");
+    });
+});
+
+describe("AiGatewayClient — tool_calls extraction", () => {
+    it("passes through OpenAI-shaped tool_calls unchanged", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_tc_openai",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        choices: [{
+                            message: {
+                                content: null,
+                                tool_calls: [{
+                                    id: "call_abc123",
+                                    type: "function",
+                                    function: { name: "get_weather", arguments: '{"city":"NYC"}' },
+                                }],
+                            },
+                        }],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "weather in NYC?" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        expect(res.tool_calls).toHaveLength(1);
+        expect(res.tool_calls[0]).toEqual({
+            id: "call_abc123",
+            name: "get_weather",
+            arguments: '{"city":"NYC"}',
+        });
+    });
+
+    it.each(["bedrock", "vertex"])(
+        "passes through %s tool_calls (rewritten into OpenAI shape server-side)",
+        async (provider) => {
+            // Pins mvgc#619's fix: bedrock/vertex rewrite native (Claude-on-Bedrock,
+            // Claude/Gemini-on-Vertex) responses into OpenAI chat-completion shape
+            // server-side, now including tool_calls, so these route through the
+            // same OpenAI-shape extraction branch as native openai. Shape taken
+            // verbatim from a real gateway response and independently live-verified
+            // through this SDK's own execute() (not just the proxy route) once
+            // mvgc#633 (the Execute-path request-construction gap) was fixed — see
+            // the "bedrock/vertex tool calls" cases in live.test.ts for the live
+            // round-trip; this one just pins client-side parsing with a mock server.
+            mockFetch(() =>
+                jsonResponse({
+                    decision: "allow",
+                    record_id: "rec_tc_bedrock",
+                    metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                    result: {
+                        status_code: 200,
+                        body: {
+                            choices: [{
+                                message: {
+                                    content: null,
+                                    tool_calls: [{
+                                        id: "tooluse_UC3P3eQqEs631dzYUXuobf",
+                                        type: "function",
+                                        function: { name: "get_weather", arguments: '{"location":"Boston"}' },
+                                    }],
+                                },
+                                finish_reason: "tool_calls",
+                            }],
+                        },
+                    },
+                }),
+            );
+
+            const client = new AiGatewayClient(baseConfig);
+            const res = await client.execute({
+                messages: [{ role: "user", content: "weather in Boston?" }],
+                provider,
+                model: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            });
+
+            expect(res.tool_calls).toHaveLength(1);
+            expect(res.tool_calls[0]).toEqual({
+                id: "tooluse_UC3P3eQqEs631dzYUXuobf",
+                name: "get_weather",
+                arguments: '{"location":"Boston"}',
+            });
+        },
+    );
+
+    it("extracts Cohere tool_calls from message.tool_calls (documented shape, not fixture-verified)", async () => {
+        // NOT fixture-verified (no live Cohere credential was available to
+        // capture a real tool-calling response) — based on Cohere's
+        // documented v2 API. See axemere-sdks#11 Group C.
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_cohere_tc",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        message: {
+                            role: "assistant",
+                            tool_plan: "I will check the weather.",
+                            tool_calls: [{
+                                id: "get_weather_1",
+                                type: "function",
+                                function: { name: "get_weather", arguments: '{"location":"Boston"}' },
+                            }],
+                        },
+                        finish_reason: "TOOL_CALL",
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "weather in Boston?" }],
+            provider: "cohere",
+            model: "command-r",
+        });
+
+        expect(res.tool_calls).toHaveLength(1);
+        expect(res.tool_calls[0]).toEqual({
+            id: "get_weather_1",
+            name: "get_weather",
+            arguments: '{"location":"Boston"}',
+        });
+    });
+
+    it("extracts Anthropic tool_use blocks", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_tc_ant",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        content: [
+                            { type: "text", text: "Let me check." },
+                            { type: "tool_use", id: "toolu_1", name: "get_weather", input: { city: "NYC" } },
+                        ],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "weather in NYC?" }],
+            provider: "anthropic",
+            model: "claude-3-5-sonnet-20241022",
+        });
+
+        expect(res.tool_calls).toHaveLength(1);
+        expect(res.tool_calls[0].id).toBe("toolu_1");
+        expect(res.tool_calls[0].name).toBe("get_weather");
+        expect(JSON.parse(res.tool_calls[0].arguments)).toEqual({ city: "NYC" });
+    });
+
+    it("extracts Gemini functionCall parts and synthesizes an id when missing", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_tc_gem",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        candidates: [
+                            { content: { parts: [{ functionCall: { name: "get_weather", args: { city: "NYC" } } }] } },
+                        ],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "weather in NYC?" }],
+            provider: "gemini",
+            model: "gemini-2.0-flash",
+        });
+
+        expect(res.tool_calls).toHaveLength(1);
+        expect(res.tool_calls[0].id).toMatch(/^call_/);
+        expect(res.tool_calls[0].name).toBe("get_weather");
+        expect(JSON.parse(res.tool_calls[0].arguments)).toEqual({ city: "NYC" });
+    });
+
+    it("preserves Gemini's own functionCall id when present", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_tc_gem_id",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        candidates: [
+                            { content: { parts: [{ functionCall: { id: "gem_call_1", name: "get_weather", args: {} } }] } },
+                        ],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "weather?" }],
+            provider: "gemini",
+            model: "gemini-2.0-flash",
+        });
+
+        expect(res.tool_calls[0].id).toBe("gem_call_1");
+    });
+
+    it("returns an empty array when there are no tool calls", async () => {
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_no_tc",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: {
+                    status_code: 200,
+                    body: { choices: [{ message: { content: "hello" } }] },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        expect(res.tool_calls).toEqual([]);
+    });
+});
+
+describe("AiGatewayClient — Gemini tools request translation", () => {
+    it("translates OpenAI-shaped tools into functionDeclarations", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_gem_tools" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "weather?" }],
+            provider: "gemini",
+            model: "gemini-2.0-flash",
+            tools: [{
+                type: "function",
+                function: {
+                    name: "get_weather",
+                    description: "Get the weather",
+                    parameters: {
+                        type: "object",
+                        properties: { city: { type: "string" } },
+                        additionalProperties: false,
+                    },
+                },
+            }],
+        });
+
+        const tools = capturedParams["tools"] as Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
+        expect(tools).toHaveLength(1);
+        const declarations = tools[0].functionDeclarations;
+        expect(declarations).toHaveLength(1);
+        expect(declarations[0]["name"]).toBe("get_weather");
+        expect(declarations[0]["description"]).toBe("Get the weather");
+        const params = declarations[0]["parameters"] as Record<string, unknown>;
+        expect(params["additionalProperties"]).toBeUndefined();
+    });
+
+    it("strips additionalProperties/strict recursively from nested schemas", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_gem_tools_nested" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "gemini",
+            model: "gemini-2.0-flash",
+            tools: [{
+                type: "function",
+                function: {
+                    name: "nested",
+                    parameters: {
+                        type: "object",
+                        additionalProperties: false,
+                        strict: true,
+                        properties: {
+                            address: {
+                                type: "object",
+                                additionalProperties: false,
+                                properties: { city: { type: "string" } },
+                            },
+                        },
+                    },
+                },
+            }],
+        });
+
+        const tools = capturedParams["tools"] as Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
+        const params = tools[0].functionDeclarations[0]["parameters"] as Record<string, unknown>;
+        expect(params["additionalProperties"]).toBeUndefined();
+        expect(params["strict"]).toBeUndefined();
+        const address = (params["properties"] as Record<string, unknown>)["address"] as Record<string, unknown>;
+        expect(address["additionalProperties"]).toBeUndefined();
+    });
+
+    it("leaves native Gemini functionDeclarations tool blocks unchanged", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_gem_tools_native" });
+        });
+
+        const nativeTool = { functionDeclarations: [{ name: "already_native" }] };
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "gemini",
+            model: "gemini-2.0-flash",
+            tools: [nativeTool],
+        });
+
+        expect(capturedParams["tools"]).toEqual([nativeTool]);
+    });
+
+    it.each([
+        ["auto", { mode: "AUTO" }],
+        ["required", { mode: "ANY" }],
+        ["none", { mode: "NONE" }],
+        [
+            { type: "function", function: { name: "get_weather" } },
+            { mode: "ANY", allowedFunctionNames: ["get_weather"] },
+        ],
+    ])("translates tool_choice %j into toolConfig %j", async (openaiChoice, geminiConfig) => {
+        // Live-verified: Gemini's real API rejects a top-level tool_choice
+        // field outright with a 400 ("Unknown name \"tool_choice\": Cannot
+        // find field."). All four values live-verified to produce the
+        // expected behavior, including "none" genuinely suppressing tool
+        // use (unlike Anthropic's tool_choice="none", which doesn't).
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_gem_tool_choice" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "gemini",
+            model: "gemini-3.8-flash",
+            tool_choice: openaiChoice,
+        });
+
+        expect(capturedParams["tool_choice"]).toBeUndefined();
+        expect(capturedParams["toolConfig"]).toEqual({ functionCallingConfig: geminiConfig });
+    });
+
+    it("leaves tools untouched for non-Gemini providers", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_openai_tools" });
+        });
+
+        const openaiTool = { type: "function", function: { name: "get_weather", parameters: {} } };
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+            tools: [openaiTool],
+        });
+
+        expect(capturedParams["tools"]).toEqual([openaiTool]);
+    });
+});
+
+describe("AiGatewayClient — Anthropic tools/tool_choice request translation", () => {
+    it("translates OpenAI-shaped tools into Anthropic's custom-tool shape", async () => {
+        // Live-verified: Anthropic's real API rejects OpenAI-shaped tools
+        // outright with a 400 ("Input tag 'function' ... does not match any
+        // of the expected tags"). This translation is what makes a real
+        // tool call work at all.
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_ant_tools" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "weather?" }],
+            provider: "anthropic",
+            model: "claude-haiku-4-5-20251001",
+            tools: [{
+                type: "function",
+                function: {
+                    name: "get_weather",
+                    description: "Get the weather",
+                    parameters: { type: "object", properties: { city: { type: "string" } } },
+                },
+            }],
+        });
+
+        const tools = capturedParams["tools"] as Array<Record<string, unknown>>;
+        expect(tools).toHaveLength(1);
+        expect(tools[0]).toEqual({
+            name: "get_weather",
+            description: "Get the weather",
+            input_schema: { type: "object", properties: { city: { type: "string" } } },
+        });
+    });
+
+    it("leaves native Anthropic tool blocks unchanged", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_ant_tools_native" });
+        });
+
+        const nativeTool = { name: "already_native", input_schema: { type: "object" } };
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "anthropic",
+            model: "claude-haiku-4-5-20251001",
+            tools: [nativeTool],
+        });
+
+        expect(capturedParams["tools"]).toEqual([nativeTool]);
+    });
+
+    it.each([
+        ["auto", { type: "auto" }],
+        ["required", { type: "any" }],
+        ["none", { type: "none" }],
+        [{ type: "function", function: { name: "get_weather" } }, { type: "tool", name: "get_weather" }],
+    ])("translates tool_choice %j to %j", async (openaiChoice, anthropicChoice) => {
+        // "auto" and "required"/force-specific are live-verified to produce
+        // the expected behavior; "none" is live-verified only as
+        // syntactically accepted (no 400) — see translateAnthropicToolChoice.
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_ant_tool_choice" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "anthropic",
+            model: "claude-haiku-4-5-20251001",
+            tool_choice: openaiChoice,
+        });
+
+        expect(capturedParams["tool_choice"]).toEqual(anthropicChoice);
+    });
+
+    it("leaves an already-native tool_choice unchanged", async () => {
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_ant_tool_choice_native" });
+        });
+
+        const nativeChoice = { type: "tool", name: "get_weather" };
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "anthropic",
+            model: "claude-haiku-4-5-20251001",
+            tool_choice: nativeChoice,
+        });
+
+        expect(capturedParams["tool_choice"]).toEqual(nativeChoice);
+    });
+});
+
+describe("AiGatewayClient — wire request (provider-native request shaping)", () => {
+    it("builds Gemini \"contents\" instead of \"messages\", with role mapping", async () => {
+        // Reproduces axemere-sdks#14: Gemini has no "messages" field at all.
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_wire_gem" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [
+                { role: "user", content: "hello" },
+                { role: "assistant", content: "hi there" },
+            ],
+            provider: "gemini",
+            model: "gemini-1.5-pro",
+        });
+
+        expect(capturedParams["messages"]).toBeUndefined();
+        const contents = capturedParams["contents"] as Array<{
+            role: string;
+            parts: Array<{ text: string }>;
+        }>;
+        expect(contents).toHaveLength(2);
+        expect(contents[0]).toEqual({ role: "user", parts: [{ text: "hello" }] });
+        expect(contents[1]).toEqual({ role: "model", parts: [{ text: "hi there" }] });
+    });
+
+    it("folds temperature/max_tokens into Gemini's generationConfig, not top-level", async () => {
+        // Gemini's API 400s on unrecognized top-level fields — temperature
+        // and max_tokens must never land there.
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_wire_gem_cfg" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "gemini",
+            model: "gemini-1.5-pro",
+            temperature: 0.7,
+            max_tokens: 500,
+            topP: 0.9,
+        });
+
+        expect(capturedParams["temperature"]).toBeUndefined();
+        expect(capturedParams["max_tokens"]).toBeUndefined();
+        expect(capturedParams["generationConfig"]).toEqual({
+            temperature: 0.7,
+            maxOutputTokens: 500,
+        });
+        expect(capturedParams["topP"]).toBe(0.9);
+    });
+
+    it("lifts a system-role message out of Anthropic's messages into a top-level \"system\" field", async () => {
+        // Reproduces axemere-sdks#14: Anthropic 400s on a "system" role
+        // inside messages[]; it must be split out instead.
+        let capturedParams: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+            capturedParams = (body["action"] as Record<string, unknown>)["params"] as Record<
+                string,
+                unknown
+            >;
+            return jsonResponse({ decision: "allow", record_id: "rec_wire_ant_system" });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        await client.execute({
+            messages: [
+                { role: "system", content: "be concise" },
+                { role: "user", content: "hi" },
+            ],
+            provider: "anthropic",
+            model: "claude-3-5-sonnet-20241022",
+        });
+
+        expect(capturedParams["system"]).toBe("be concise");
+        const messages = capturedParams["messages"] as Array<{ role: string }>;
+        expect(messages).toHaveLength(1);
+        expect(messages[0].role).toBe("user");
+    });
+});
+
 describe("AiGatewayClient — error mapping", () => {
     const client = new AiGatewayClient(baseConfig);
     const params = {

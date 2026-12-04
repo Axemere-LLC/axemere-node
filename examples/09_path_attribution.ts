@@ -9,7 +9,12 @@
  *   3. Proxy path attribution — attribution encoded in the URL, zero-config for clients
  *
  * URL format for proxy path attribution:
- *   /proxy/{provider}[/w/{workload_id}][/p/{project_id}][/a/{account_id}][/c/{customer_id}]/
+ *   /proxy/{provider}[/k/{gateway_token}][/w/{workload_id}][/p/{project_id}][/a/{account_id}][/c/{customer_id}]/
+ *
+ * /k/{gateway_token} matters beyond attribution: some provider SDKs (e.g.
+ * Anthropic's, which sends its credential via an "x-api-key" header rather
+ * than "Authorization: Bearer") need it embedded in the URL to authenticate
+ * at all, since the gateway doesn't recognize that header as gateway auth.
  *
  * The gateway strips all labeled segments before forwarding to the upstream provider.
  * Attribution flows automatically on every request from a client bound to that base URL.
@@ -26,6 +31,34 @@ import dotenv from "dotenv";
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { AiGatewayConfig, AiGatewayClient } from "@axemere/gateway";
+
+// Mirrors the conditional-omission logic AiGatewayConfig.proxyUrl() already
+// uses internally: gateway_token, workload_id, and project_id are all
+// optional, so an unset one must drop its path segment entirely rather than
+// leave an empty "/w//p/..." gap, which the gateway can't resolve
+// attribution from. The /k/{token} segment matters beyond just being
+// optional: Anthropic's SDK sends its credential via an "x-api-key" header,
+// which the gateway doesn't accept as gateway auth for the proxy route — the
+// URL-embedded token is what actually authenticates the request for it.
+function attributionPath(cfg: AiGatewayConfig, opts: { customerId?: string } = {}): string {
+    let path = "";
+    if (cfg.gateway_token) path += `/k/${cfg.gateway_token}`;
+    if (cfg.workload_id) path += `/w/${cfg.workload_id}`;
+    if (opts.customerId) {
+        path += `/c/${opts.customerId}`;
+    } else if (cfg.project_id) {
+        path += `/p/${cfg.project_id}`;
+    }
+    return path;
+}
+
+// Gateway tokens are live credentials — the gateway redacts /k/{token} in
+// its own server-side logs, but nothing does that for a client-side
+// console.log automatically. Never print a baseURL built with
+// attributionPath() without passing it through this first.
+function redactToken(url: string, cfg: AiGatewayConfig): string {
+    return cfg.gateway_token ? url.replace(cfg.gateway_token, "***") : url;
+}
 
 // ---------------------------------------------------------------------------
 // Method 1: Explicit API with full attribution in the request body
@@ -85,11 +118,11 @@ async function demoOpenAIPathAttribution(cfg: AiGatewayConfig): Promise<void> {
     // OpenAI SDK appends /chat/completions (no /v1 prefix) to baseURL, so /v1 must
     // be included in the base URL after the attribution labels. The gateway parses
     // labeled segments and stops at 'v1', forwarding /v1/chat/completions upstream.
-    const baseURL = `${cfg.gateway_url}/proxy/openai/w/${cfg.workload_id}/p/${cfg.project_id}/v1`;
-    console.log(`Base URL: ${baseURL}`);
+    const baseURL = `${cfg.gateway_url}/proxy/openai${attributionPath(cfg)}/v1`;
+    console.log(`Base URL: ${redactToken(baseURL, cfg)}`);
     console.log("Attribution is encoded in the URL — no per-request headers needed.");
 
-    const client = new OpenAI({ baseURL, apiKey: "any-value" });
+    const client = new OpenAI({ baseURL, apiKey: cfg.gateway_token || "any-value" });
     const response = await client.chat.completions.create({
         model: "gpt-4o-mini",
         max_tokens: 64,
@@ -102,10 +135,10 @@ async function demoAnthropicPathAttribution(cfg: AiGatewayConfig): Promise<void>
     console.log("\n--- Method 3b: Anthropic SDK with path attribution ---");
 
     // Anthropic SDK includes /v1 in its endpoint paths, so no /v1 suffix in baseURL.
-    const baseURL = `${cfg.gateway_url}/proxy/anthropic/w/${cfg.workload_id}/p/${cfg.project_id}`;
-    console.log(`Base URL: ${baseURL}`);
+    const baseURL = `${cfg.gateway_url}/proxy/anthropic${attributionPath(cfg)}`;
+    console.log(`Base URL: ${redactToken(baseURL, cfg)}`);
 
-    const client = new Anthropic({ baseURL, apiKey: "any-value" });
+    const client = new Anthropic({ baseURL, apiKey: cfg.gateway_token || "any-value" });
     const response = await client.messages.create({
         model: "claude-haiku-4-5-20251001",
         max_tokens: 64,
@@ -122,16 +155,18 @@ async function demoPerCustomerSaaS(cfg: AiGatewayConfig): Promise<void> {
     // No per-request header injection — attribution flows automatically.
     function makeClient(customerId: string): Anthropic {
         return new Anthropic({
-            baseURL: `${cfg.gateway_url}/proxy/anthropic/w/${cfg.workload_id}/c/${customerId}`,
-            apiKey: "any-value",
+            baseURL: `${cfg.gateway_url}/proxy/anthropic${attributionPath(cfg, { customerId })}`,
+            apiKey: cfg.gateway_token || "any-value",
         });
     }
 
     const acmeClient = makeClient("cust-acme-corp");
     const globexClient = makeClient("cust-globex-ind");
 
-    console.log(`ACME base URL:   ${cfg.gateway_url}/proxy/anthropic/w/${cfg.workload_id}/c/cust-acme-corp`);
-    console.log(`Globex base URL: ${cfg.gateway_url}/proxy/anthropic/w/${cfg.workload_id}/c/cust-globex-ind`);
+    const acmeURL = `${cfg.gateway_url}/proxy/anthropic${attributionPath(cfg, { customerId: "cust-acme-corp" })}`;
+    const globexURL = `${cfg.gateway_url}/proxy/anthropic${attributionPath(cfg, { customerId: "cust-globex-ind" })}`;
+    console.log(`ACME base URL:   ${redactToken(acmeURL, cfg)}`);
+    console.log(`Globex base URL: ${redactToken(globexURL, cfg)}`);
     console.log("Both calls are attributed to different customer_ids automatically.");
 
     const acmeResp = await acmeClient.messages.create({
