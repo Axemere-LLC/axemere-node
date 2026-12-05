@@ -20,14 +20,16 @@ jobs:
         with:
           version: 9
 
+      # Trusted Publishing needs a recent npm CLI, which in turn needs a
+      # recent Node — npm@latest (12.x) requires Node >=22.22.2. This only
+      # affects the CI build/publish environment, not the published
+      # packages' own engines.node (">=18") for consumers.
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
-      # Trusted Publishing requires a recent npm CLI; the one bundled with
-      # Node 20 predates OIDC support.
       - name: Update npm
         run: npm install -g npm@latest
 
