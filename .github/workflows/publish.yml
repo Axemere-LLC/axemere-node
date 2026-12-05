@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
 
+# Required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed.
+permissions:
+  id-token: write
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -21,6 +26,11 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
+      # Trusted Publishing requires a recent npm CLI; the one bundled with
+      # Node 20 predates OIDC support.
+      - name: Update npm
+        run: npm install -g npm@latest
+
       - run: pnpm install
 
       - run: pnpm -r build
@@ -29,27 +39,26 @@ jobs:
       # jest as an (unrecognized) CLI flag instead of consuming it itself.
       - run: pnpm -r --if-present test
 
+      # Publishing goes through plain `npm publish` (not `pnpm publish`) so the
+      # OIDC trusted-publishing exchange — an npm CLI feature — is guaranteed
+      # to apply. Each package must be registered as trusting this repo +
+      # workflow file on npmjs.com (Package settings -> Trusted Publisher).
       - name: Publish @axemere/gateway
-        run: pnpm publish --filter @axemere/gateway --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+        working-directory: packages/gateway
 
       - name: Publish @axemere/gateway-openai
-        run: pnpm publish --filter @axemere/gateway-openai --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+        working-directory: packages/gateway-openai
 
       - name: Publish @axemere/gateway-anthropic
-        run: pnpm publish --filter @axemere/gateway-anthropic --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+        working-directory: packages/gateway-anthropic
 
       - name: Publish @axemere/gateway-google
-        run: pnpm publish --filter @axemere/gateway-google --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+        working-directory: packages/gateway-google
 
       - name: Publish @axemere/gateway-langchain
-        run: pnpm publish --filter @axemere/gateway-langchain --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+        working-directory: packages/gateway-langchain
