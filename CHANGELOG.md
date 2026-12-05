@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Cohere now fully supports tool calling — the upstream gateway fix landed, closing the gap called
+  out in the 1.0.2 Known Issues.
+
+---
+
+## [1.0.2] - 2026-12-04
+
 ### Added
 - One consistent way to use tool/function calling with every provider — OpenAI, Anthropic,
   Gemini, Bedrock, Vertex, and Cohere all return the same normalized `tool_calls` list, so you
@@ -99,7 +107,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - `@axemere/gateway-openai`: unit tests now correctly isolate against live `AXEMERE_*` environment variables so the suite passes whether or not real credentials are present.
 - `@axemere/gateway-anthropic`: same test environment isolation fix as `gateway-openai`.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.1...v1.0.2
+[0.2.1]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Axemere-LLC/axemere-node/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/Axemere-LLC/axemere-node/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/Axemere-LLC/axemere-node/compare/v0.1.8...v0.1.9

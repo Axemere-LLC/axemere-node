@@ -152,6 +152,38 @@ describeLive("Live: bedrock/vertex tool calls", () => {
     }
 });
 
+describeLive("Live: Cohere tool calls", () => {
+    // Cohere's explicit-mode connector used to drop every param besides
+    // model/messages/max_tokens, so tools/tool_choice never reached Cohere
+    // at all (mvgc#624). Fixed server-side and independently re-verified
+    // live against /v1/actions:execute (not proxy mode, which mvgc's own
+    // fix verification used); this pins the fix against a regression.
+    it("returns structured tool_calls", async () => {
+        const client = makeClient();
+        const result = await client.execute({
+            provider: "cohere",
+            model: "command-a-03-2025",
+            messages: [{ role: "user", content: "What is the weather in Boston? You MUST call the get_weather function." }],
+            max_tokens: 200,
+            tools: [{
+                type: "function",
+                function: {
+                    name: "get_weather",
+                    description: "Get the current weather for a location",
+                    parameters: {
+                        type: "object",
+                        properties: { location: { type: "string", description: "City name" } },
+                        required: ["location"],
+                    },
+                },
+            }],
+            tool_choice: "required",
+        });
+        expect(result.tool_calls).toHaveLength(1);
+        expect(result.tool_calls[0].name).toBe("get_weather");
+    }, 30000);
+});
+
 describeLive("Live: Anthropic tool-definition translation", () => {
     // Anthropic's real API rejects OpenAI-shaped tools outright with a 400
     // ("Input tag 'function' ... does not match any of the expected
