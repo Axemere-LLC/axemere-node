@@ -24,8 +24,8 @@ console.log(res.content);
 Every provider in the MVGC gateway registry, re-exported as `PROVIDER_ROUTES` from
 `@axemere/gateway`: `openai`, `anthropic`, `gemini` (alias `google`), `cohere`, `mistral`,
 `groq`, `deepseek`, `together`, `minimax`, `moonshot`, `zhipu`, `xai`, `perplexity`,
-`openrouter`, `nvidia-nim`, `upstage`, `fireworks`, `qwen`, `bytedance`, `stepfun`, `bedrock`,
-`vertex`, `azure_openai`.
+`openrouter`, `nvidia-nim`, `upstage`, `fireworks`, `qwen`, `stepfun`, `bedrock`,
+`vertex`, `azure_openai`, `custom`.
 
 ## Proxy-mode convenience re-exports
 

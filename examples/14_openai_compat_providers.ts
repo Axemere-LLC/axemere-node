@@ -12,7 +12,7 @@
  * them rather than needing one example per provider:
  *
  *   deepseek, mistral, xai, perplexity, groq, together, fireworks,
- *   openrouter, nvidia-nim, upstage, qwen, moonshot, minimax, bytedance,
+ *   openrouter, nvidia-nim, upstage, qwen, moonshot, minimax,
  *   stepfun, zhipu
  *
  * Run:

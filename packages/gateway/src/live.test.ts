@@ -12,6 +12,7 @@
  */
 
 import { AiGatewayClient, AiGatewayConfig, GatewayError, PolicyDeniedError } from "./index";
+import { aiGatewayHeaders, PLACEHOLDER_API_KEY } from "./headers";
 
 const GATEWAY_TOKEN = process.env["AXEMERE_GATEWAY_TOKEN"];
 const GATEWAY_URL = process.env["AXEMERE_GATEWAY_URL"] ?? "https://us.gw.axemere.ai";
@@ -25,6 +26,15 @@ function makeClient(token?: string): AiGatewayClient {
     const cfg = new AiGatewayConfig({
         gateway_url: GATEWAY_URL,
         gateway_token: token ?? GATEWAY_TOKEN ?? "",
+    });
+    return new AiGatewayClient(cfg);
+}
+
+function makeClientWithLabels(labels: Record<string, string>): AiGatewayClient {
+    const cfg = new AiGatewayConfig({
+        gateway_url: GATEWAY_URL,
+        gateway_token: GATEWAY_TOKEN ?? "",
+        labels,
     });
     return new AiGatewayClient(cfg);
 }
@@ -290,6 +300,106 @@ describeLive("Live: streaming", () => {
         expect(finalChunks.length).toBeGreaterThan(0);
         const final = finalChunks[finalChunks.length - 1];
         expect(final.metering).toBeDefined();
+    }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// labels_dropped (X-MVGC-Labels-Dropped) — both ingress paths
+//
+// Covers the Action API (execute() non-streaming and streaming) and proxy
+// mode (raw fetch via the gateway's header-based routing). over_cap is used
+// as the canary for "the gateway dropped something and reported it
+// correctly" — the gateway applies the identical cap/validation/reporting
+// rule to invalid keys/values, which the mocked unit tests already cover
+// exhaustively; a second paid live case here would duplicate that signal
+// without adding confidence.
+// ---------------------------------------------------------------------------
+
+describeLive("Live: labels_dropped", () => {
+    it("reports no drop for a normal label set", async () => {
+        const client = makeClientWithLabels({ env: "sdk-live-test" });
+        const result = await client.execute({
+            provider: PROVIDER,
+            model: MODEL,
+            messages: [{ role: "user", content: "Reply with the single word: pong" }],
+            max_tokens: 10,
+        });
+        expect(result.content).toBeTruthy();
+        expect(result.labels_dropped).toBeUndefined();
+    }, 30000);
+
+    it("reports exactly one over_cap drop for 101 labels", async () => {
+        const labels: Record<string, string> = {};
+        for (let i = 0; i < 101; i++) labels[`label_${i}`] = `v${i}`;
+        const client = makeClientWithLabels(labels);
+
+        const result = await client.execute({
+            provider: PROVIDER,
+            model: MODEL,
+            messages: [{ role: "user", content: "Reply with the single word: pong" }],
+            max_tokens: 10,
+        });
+
+        expect(result.content).toBeTruthy();
+        expect(result.labels_dropped).toBeDefined();
+        expect(result.labels_dropped?.count).toBe(1);
+        expect(result.labels_dropped?.reasons).toEqual(["over_cap"]);
+        expect(result.labels_dropped?.keys.length).toBe(1);
+    }, 30000);
+
+    it("reports the same over_cap drop on the final streamed chunk", async () => {
+        const labels: Record<string, string> = {};
+        for (let i = 0; i < 101; i++) labels[`label_${i}`] = `v${i}`;
+        const client = makeClientWithLabels(labels);
+
+        const stream = await client.execute({
+            stream: true,
+            provider: PROVIDER,
+            model: MODEL,
+            messages: [{ role: "user", content: "Reply with the single word: pong" }],
+            max_tokens: 10,
+        });
+
+        const chunks = [];
+        for await (const chunk of stream) {
+            chunks.push(chunk);
+        }
+
+        const nonFinal = chunks.filter((c) => !c.is_final);
+        const final = chunks.filter((c) => c.is_final);
+
+        expect(nonFinal.every((c) => c.labels_dropped === undefined)).toBe(true);
+        expect(final.length).toBeGreaterThan(0);
+        expect(final[final.length - 1].labels_dropped?.reasons).toEqual(["over_cap"]);
+    }, 30000);
+
+    it("reports malformed_header for invalid JSON in proxy mode", async () => {
+        // Proxy mode (header-based routing, same as the wrapper packages use)
+        // via a raw fetch, bypassing the SDK's own label JSON-encoding — which
+        // can never itself produce invalid JSON — to reach the header this
+        // package doesn't parse on its own (documented in the wrapper READMEs).
+        const cfg = new AiGatewayConfig({ gateway_url: GATEWAY_URL, gateway_token: GATEWAY_TOKEN ?? "" });
+        const headers: Record<string, string> = {
+            ...aiGatewayHeaders(cfg, { targetHost: "api.anthropic.com" }),
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "x-api-key": PLACEHOLDER_API_KEY,
+            "X-MVGC-Labels": "{not-valid-json",
+        };
+
+        const res = await fetch(`${GATEWAY_URL}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                model: MODEL,
+                max_tokens: 10,
+                messages: [{ role: "user", content: "Reply with the single word: pong" }],
+            }),
+        });
+
+        expect(res.headers.get("X-MVGC-Labels-Dropped")).toBe("0; reasons=malformed_header");
+        const body = (await res.json()) as { content: Array<{ text: string }> };
+        expect(body.content[0].text).toBeTruthy();
     }, 30000);
 });
 

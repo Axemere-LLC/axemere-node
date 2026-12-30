@@ -24,10 +24,10 @@ function mockFetch(impl: MockFetchImpl): jest.SpyInstance {
     return jest.spyOn(globalThis, "fetch").mockImplementation(impl as typeof fetch);
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
     return new Response(JSON.stringify(body), {
         status,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...extraHeaders },
     });
 }
 
@@ -132,6 +132,33 @@ describe("AiGatewayClient — target_host override", () => {
         const action = capturedBody["action"] as Record<string, unknown>;
         expect(action["target_host"]).toBe("custom.proxy.internal");
     });
+
+    it("needs no target_host for the custom provider — unlike azure_openai, it has a placeholder", async () => {
+        // custom's real destination is resolved server-side from the
+        // credential, like bedrock/vertex, not from anything the SDK sends
+        // (axemere-sdks#41).
+        let capturedBody: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+            return jsonResponse({
+                decision: "allow",
+                record_id: "rec_custom",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: { status_code: 200, body: { choices: [{ message: { content: "ok" } }] } },
+            });
+        });
+
+        const client = new AiGatewayClient(baseConfig);
+        const result = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "custom",
+            model: "whatever-the-byoc-endpoint-calls-it",
+        });
+        expect(result.content).toBe("ok");
+        const action = capturedBody["action"] as Record<string, unknown>;
+        expect(action["target_host"]).toBe("custom.proxy.mvgc.internal");
+        expect(action["target_path"]).toBe("");
+    });
 });
 
 describe("AiGatewayClient — successful response (OpenAI)", () => {
@@ -164,6 +191,105 @@ describe("AiGatewayClient — successful response (OpenAI)", () => {
         expect(res.record_hash).toBe("abc123");
         expect(res.provider).toBe("openai");
         expect(res.metering.tokens_in).toBe(10);
+    });
+});
+
+describe("AiGatewayClient — labels_dropped", () => {
+    const okBody = {
+        decision: "allow",
+        record_id: "rec_labels",
+        result: { status_code: 200, body: { model: "gpt-4o", choices: [{ message: { content: "hi" } }] } },
+    };
+
+    it("leaves labels_dropped undefined when the header is absent", async () => {
+        mockFetch(() => jsonResponse(okBody));
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        expect(res.labels_dropped).toBeUndefined();
+    });
+
+    it("parses a well-formed header", async () => {
+        mockFetch(() =>
+            jsonResponse(okBody, 200, { "X-MVGC-Labels-Dropped": "3; reasons=over_cap,invalid; keys=foo,bar,baz" }),
+        );
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        expect(res.labels_dropped).toEqual({
+            count: 3,
+            reasons: ["over_cap", "invalid"],
+            keys: ["foo", "bar", "baz"],
+        });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("defaults count to 0 when unparseable, but still parses reasons/keys", async () => {
+        mockFetch(() =>
+            jsonResponse(okBody, 200, { "X-MVGC-Labels-Dropped": "notanumber; reasons=invalid; keys=foo" }),
+        );
+        jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        expect(res.labels_dropped).toEqual({
+            count: 0,
+            reasons: ["invalid"],
+            keys: ["foo"],
+        });
+    });
+
+    it("attaches labels_dropped only to the final streamed chunk", async () => {
+        const sse =
+            'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}\n\n' +
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n';
+        mockFetch(
+            () =>
+                new Response(sse, {
+                    status: 200,
+                    headers: { "Content-Type": "text/event-stream", "X-MVGC-Labels-Dropped": "2; reasons=over_cap; keys=foo,bar" },
+                }),
+        );
+        jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+        const client = new AiGatewayClient(baseConfig);
+        const stream = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+            stream: true,
+        });
+
+        const chunks = [];
+        for await (const chunk of stream) {
+            chunks.push(chunk);
+        }
+
+        const nonFinal = chunks.filter((c) => !c.is_final);
+        const final = chunks.find((c) => c.is_final);
+
+        expect(nonFinal.every((c) => c.labels_dropped === undefined)).toBe(true);
+        expect(final?.labels_dropped).toEqual({
+            count: 2,
+            reasons: ["over_cap"],
+            keys: ["foo", "bar"],
+        });
     });
 });
 
@@ -1001,6 +1127,69 @@ describe("AiGatewayClient — error mapping", () => {
         }
     });
 
+    it("uses the gateway's real message text, not a generic placeholder", async () => {
+        mockFetch(() =>
+            jsonResponse(
+                {
+                    error: "quota_exceeded",
+                    message: "Axemere quota for organization org_x: no active subscription. The request was not sent to the provider.",
+                    upgrade_url: "https://axemere.ai/upgrade",
+                },
+                429,
+            ),
+        );
+        try {
+            await client.execute(params);
+            throw new Error("expected QuotaExceededError");
+        } catch (err) {
+            const e = err as QuotaExceededError;
+            expect(e).toBeInstanceOf(QuotaExceededError);
+            expect(e.message).toBe(
+                "Axemere quota for organization org_x: no active subscription. The request was not sent to the provider.",
+            );
+        }
+    });
+
+    it("falls back to a generic message when the gateway omits one", async () => {
+        mockFetch(() => jsonResponse({ error: "quota_exceeded" }, 429));
+        try {
+            await client.execute(params);
+            throw new Error("expected QuotaExceededError");
+        } catch (err) {
+            const e = err as QuotaExceededError;
+            expect(e.message).toBe("Quota exceeded");
+            expect(e.code).toBeUndefined();
+        }
+    });
+
+    it.each(["no_subscription", "rate_limited"])(
+        "exposes code=%s, distinguishing subscription-state denials from rate limits",
+        async (code) => {
+            // mvgc#815 follow-up (axemere-sdks#37). Exact shape confirmed
+            // live against dev gateway/v0.79.111.
+            mockFetch(() =>
+                jsonResponse(
+                    {
+                        error: "quota_exceeded",
+                        source: "axemere",
+                        org_id: "org_x",
+                        message: "Axemere quota for organization org_x: ...",
+                        upgrade_url: "https://up",
+                        code,
+                    },
+                    429,
+                ),
+            );
+            try {
+                await client.execute(params);
+                throw new Error("expected QuotaExceededError");
+            } catch (err) {
+                const e = err as QuotaExceededError;
+                expect(e.code).toBe(code);
+            }
+        },
+    );
+
     it("throws GatewayTimeoutError on HTTP 504", async () => {
         mockFetch(() => new Response("gateway timeout", { status: 504 }));
         await expect(client.execute(params)).rejects.toThrow(GatewayTimeoutError);
@@ -1186,5 +1375,101 @@ describe("AiGatewayClient — wire request", () => {
         });
         const attribution = capturedBody["attribution"] as Record<string, unknown>;
         expect(attribution?.["project_id"]).toBe("proj_xyz");
+    });
+
+    it("merges per-call labels on top of config labels, per-call keys winning on conflict", async () => {
+        // Matches the Go SDK and the sdk-interface-contract spec: per-call
+        // labels are MERGED, not a full replace -- a config-only key must
+        // survive, and a key present in both must take the per-call value.
+        let capturedBody: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+            return jsonResponse({
+                decision: "allow",
+                record_id: "rec_labels_merge",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: { status_code: 200, body: { choices: [{ message: { content: "ok" } }] } },
+            });
+        });
+
+        const client = new AiGatewayClient(
+            new AiGatewayConfig({
+                gateway_url: "http://localhost:7080",
+                labels: { env: "prod", team: "ml" },
+            }),
+        );
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+            labels: { team: "platform", run: "nightly" },
+        });
+
+        const attribution = capturedBody["attribution"] as Record<string, unknown>;
+        expect(attribution?.["labels"]).toEqual({
+            env: "prod",       // config-only key survives
+            team: "platform",  // per-call key wins on conflict
+            run: "nightly",    // per-call-only key included
+        });
+    });
+
+    it("falls back to config labels entirely when none are passed per call", async () => {
+        let capturedBody: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+            return jsonResponse({
+                decision: "allow",
+                record_id: "rec_labels_fallback",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: { status_code: 200, body: { choices: [{ message: { content: "ok" } }] } },
+            });
+        });
+
+        const client = new AiGatewayClient(
+            new AiGatewayConfig({ gateway_url: "http://localhost:7080", labels: { env: "prod" } }),
+        );
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+        });
+
+        const attribution = capturedBody["attribution"] as Record<string, unknown>;
+        expect(attribution?.["labels"]).toEqual({ env: "prod" });
+    });
+
+    it("threads per-call workload_id/account_id/customer_id into the request", async () => {
+        let capturedBody: Record<string, unknown> = {};
+        mockFetch((_, init) => {
+            capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+            return jsonResponse({
+                decision: "allow",
+                record_id: "rec_attr_ids",
+                metering: { cost_usd: "0", tokens_in: 0, tokens_out: 0 },
+                result: { status_code: 200, body: { choices: [{ message: { content: "ok" } }] } },
+            });
+        });
+
+        const client = new AiGatewayClient(
+            new AiGatewayConfig({
+                gateway_url: "http://localhost:7080",
+                workload_id: "wl_config",
+                account_id: "acc_config",
+                customer_id: "cust_config",
+            }),
+        );
+        await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o",
+            workload_id: "wl_call",
+            account_id: "acc_call",
+            customer_id: "cust_call",
+        });
+
+        expect(capturedBody["workload_id"]).toBe("wl_call");
+        const attribution = capturedBody["attribution"] as Record<string, unknown>;
+        expect(attribution?.["account_id"]).toBe("acc_call");
+        expect(attribution?.["customer_id"]).toBe("cust_call");
     });
 });

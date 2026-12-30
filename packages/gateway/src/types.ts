@@ -39,6 +39,17 @@ export interface ToolCall {
     arguments: string;
 }
 
+/**
+ * Attribution labels the gateway dropped from a request, parsed from the
+ * `X-MVGC-Labels-Dropped` response header. `keys` lists up to 10 of the
+ * dropped label keys; it never includes label values.
+ */
+export interface LabelsDropped {
+    count: number;
+    reasons: string[];
+    keys: string[];
+}
+
 export interface ExecuteResponse {
     content: string;
     record_id: string;
@@ -48,6 +59,7 @@ export interface ExecuteResponse {
     record_hash?: string;
     provider_response?: unknown;
     tool_calls: ToolCall[];
+    labels_dropped?: LabelsDropped;
 }
 
 export interface StreamChunk {
@@ -55,6 +67,7 @@ export interface StreamChunk {
     is_final: boolean;
     record_id?: string;
     metering?: Metering;
+    labels_dropped?: LabelsDropped;
 }
 
 /**

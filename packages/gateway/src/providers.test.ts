@@ -25,11 +25,11 @@ const EXPECTED_ROUTES: Record<string, [string, string, string]> = {
     upstage:      ["api.upstage.ai", "/v1/chat/completions", "openai"],
     fireworks:    ["api.fireworks.ai", "/inference/v1/chat/completions", "openai"],
     qwen:         ["dashscope-intl.aliyuncs.com", "/v1/chat/completions", "openai"],
-    bytedance:    ["ark.cn-beijing.volces.com", "/api/v3/chat/completions", "openai"],
     stepfun:      ["api.stepfun.com", "/v1/chat/completions", "openai"],
     bedrock:      ["bedrock-runtime.us-east-1.amazonaws.com", "", "openai"],
-    vertex:       ["us-central1-aiplatform.googleapis.com", "", "openai"],
+    vertex:       ["aiplatform.googleapis.com", "", "openai"],
     azure_openai: ["", "/openai/deployments/{model}/chat/completions?api-version=2024-12-01-preview", "openai"],
+    custom:       ["custom.proxy.mvgc.internal", "", "openai"],
 };
 
 describe("PROVIDER_ROUTES", () => {

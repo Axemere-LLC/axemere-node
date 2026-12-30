@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { uuidv7 } from "uuidv7";
 import { AiGatewayConfig } from "./config";
-import { ExecuteParams, ExecuteResponse, Message, StreamChunk, Metering, ToolCall } from "./types";
+import { ExecuteParams, ExecuteResponse, LabelsDropped, Message, StreamChunk, Metering, ToolCall } from "./types";
 import { GatewayError, PolicyDeniedError, QuotaExceededError, GatewayTimeoutError } from "./errors";
 import { PROVIDER_ROUTES } from "./providers";
+
+// Response header the gateway sets when it drops one or more attribution
+// labels (over the per-call cap, invalid key/value, or an unparseable
+// labels header on the request).
+const LABELS_DROPPED_HEADER = "X-MVGC-Labels-Dropped";
 
 type WireAttribution = {
     project_id?: string;
@@ -102,7 +107,11 @@ export class AiGatewayClient {
         const project_id   = (params.project_id   as string | undefined) ?? this.config.project_id;
         const account_id   = (params.account_id   as string | undefined) ?? this.config.account_id;
         const customer_id  = (params.customer_id  as string | undefined) ?? this.config.customer_id;
-        const labels       = (params.labels as Record<string, string> | undefined) ?? this.config.labels;
+        // Merge, not replace: config labels are the base, per-call labels are
+        // overlaid on top with per-call keys winning on conflict. Matches the
+        // Go SDK and the sdk-interface-contract spec — a caller passing one
+        // label per call must not blow away every config-level label.
+        const labels = { ...this.config.labels, ...(params.labels as Record<string, string> | undefined) };
         const provider_api_key = (params.provider_api_key as string | undefined) ?? this.config.provider_api_key;
 
         const target_path = route.path.replace("{model}", model);
@@ -218,8 +227,61 @@ export class AiGatewayClient {
             return parseStreamResponse(response, provider);
         }
 
-        return parseResponse(response, provider);
+        const result = await parseResponse(response, provider);
+        result.labels_dropped = parseLabelsDroppedHeader(response.headers.get(LABELS_DROPPED_HEADER));
+        logLabelsDropped(result.labels_dropped);
+        return result;
     }
+}
+
+// Parses the X-MVGC-Labels-Dropped response header, formatted as
+// "<count>; reasons=<csv>; keys=<csv>" (keys only — label values are never
+// included). Returns undefined when the header is absent (nothing was
+// dropped).
+//
+// Parsing is lenient: an unparseable count defaults to 0 rather than
+// discarding the whole header, since the gateway is the sole producer of
+// this format and a strict parser would only turn a minor server-side
+// formatting change into a client-side crash.
+function parseLabelsDroppedHeader(raw: string | null): LabelsDropped | undefined {
+    if (!raw) return undefined;
+
+    let count = 0;
+    let reasons: string[] = [];
+    let keys: string[] = [];
+
+    raw.split(";").forEach((part, i) => {
+        const trimmed = part.trim();
+        if (!trimmed) return;
+
+        if (i === 0) {
+            const parsed = parseInt(trimmed, 10);
+            count = isNaN(parsed) ? 0 : parsed;
+            return;
+        }
+
+        const eq = trimmed.indexOf("=");
+        if (eq === -1) return;
+        const key = trimmed.slice(0, eq).trim();
+        const value = trimmed.slice(eq + 1).trim();
+        const items = value.split(",").map((v) => v.trim()).filter((v) => v !== "");
+
+        if (key === "reasons") reasons = items;
+        else if (key === "keys") keys = items;
+    });
+
+    return { count, reasons, keys };
+}
+
+// Logs a warning when the gateway reports dropped labels, so a caller who
+// never reads ExecuteResponse.labels_dropped / StreamChunk.labels_dropped
+// still sees it surfaced somewhere. No logger abstraction exists in this
+// package today, so this uses console.warn directly rather than introducing one.
+function logLabelsDropped(d: LabelsDropped | undefined): void {
+    if (!d) return;
+    console.warn(
+        `axemere gateway dropped ${d.count} attribution label(s): reasons=${d.reasons.join(",")} keys=${d.keys.join(",")}`,
+    );
 }
 
 // Anthropic's Messages API rejects a "system"-role entry inside `messages` —
@@ -448,11 +510,13 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
     }
 
     if (response.status === 429 && obj["error"] === "quota_exceeded") {
-        const err = new QuotaExceededError("Quota exceeded");
+        const message = typeof obj["message"] === "string" ? obj["message"] : "Quota exceeded";
+        const err = new QuotaExceededError(message);
         err.status_code   = 429;
         err.response_body = data;
         err.upgrade_url   = typeof obj["upgrade_url"] === "string" ? obj["upgrade_url"] : undefined;
         err.retry_after   = typeof obj["retry_after"] === "number" ? obj["retry_after"] : undefined;
+        err.code          = typeof obj["code"] === "string" ? obj["code"] : undefined;
         throw err;
     }
 
@@ -617,6 +681,12 @@ function parseStreamResponse(response: Response, provider: string): AsyncIterabl
         };
     }
 
+    // The dropped-labels header arrives with the initial response (it is not
+    // a per-event field), so it's parsed once here and attached only to the
+    // final chunk, matching how metering already works.
+    const labelsDropped = parseLabelsDroppedHeader(response.headers.get(LABELS_DROPPED_HEADER));
+    logLabelsDropped(labelsDropped);
+
     return {
         [Symbol.asyncIterator]: async function* () {
             let recordId: string | undefined;
@@ -645,7 +715,7 @@ function parseStreamResponse(response: Response, provider: string): AsyncIterabl
                         const payload = trimmed.slice(6).trim();
 
                         if (payload === "[DONE]") {
-                            yield { content: "", is_final: true, record_id: recordId, metering };
+                            yield { content: "", is_final: true, record_id: recordId, metering, labels_dropped: labelsDropped };
                             return;
                         }
 
@@ -694,7 +764,7 @@ function parseStreamResponse(response: Response, provider: string): AsyncIterabl
             }
 
             // Stream ended without [DONE] — emit final chunk.
-            yield { content: "", is_final: true, record_id: recordId, metering };
+            yield { content: "", is_final: true, record_id: recordId, metering, labels_dropped: labelsDropped };
         },
     };
 }

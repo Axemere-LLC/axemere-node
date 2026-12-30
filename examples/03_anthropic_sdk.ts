@@ -7,8 +7,9 @@
  * - Multi-turn conversation with message history
  * - Error handling for connectivity and policy errors
  *
- * anthropicClient() sets baseURL = cfg.proxyUrl("anthropic"), encoding attribution
- * fields in the URL path so every request is attributed automatically.
+ * anthropicClient() routes through the gateway's header-based ingress (baseURL = the
+ * gateway's own URL + X-MVGC-Target-Host), sending workload_id, project_id,
+ * account_id, customer_id, and labels as attribution headers automatically.
  *
  * Run:
  *   pnpm run:03
@@ -77,7 +78,6 @@ async function main(): Promise<void> {
     const cfg = new AiGatewayConfig();
     console.log(`Gateway: ${cfg.gateway_url}`);
     console.log(`Workload: ${cfg.workload_id}  Project: ${cfg.project_id}`);
-    console.log(`Proxy URL: ${cfg.proxyUrl("anthropic")}`);
 
     const client = anthropicClient(cfg);
 

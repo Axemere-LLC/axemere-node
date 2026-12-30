@@ -2,6 +2,11 @@ import OpenAI, { AzureOpenAI } from "openai";
 import { AiGatewayConfig } from "@axemere/gateway";
 import { openaiClient, azureOpenAIClient } from "./index";
 
+function headersOf(client: OpenAI): Record<string, string> {
+    return (client as unknown as { _options: { defaultHeaders: Record<string, string> } })
+        ._options.defaultHeaders;
+}
+
 describe("openaiClient()", () => {
     it("returns an OpenAI instance", () => {
         const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080" });
@@ -9,34 +14,63 @@ describe("openaiClient()", () => {
         expect(client).toBeInstanceOf(OpenAI);
     });
 
-    it("uses proxyUrl(openai) + v1/ as baseURL", () => {
+    it("uses the bare gateway URL + /v1 as baseURL, not a /proxy/openai/ prefix", () => {
+        // header-based routing (X-MVGC-Target-Host), matching azureOpenAIClient()/
+        // genaiClient() -- not cfg.proxyUrl(), which has no way to carry labels.
         const cfg = new AiGatewayConfig({
             gateway_url: "http://localhost:7080",
             gateway_token: "tok_test",
-            project_id: "",
-            account_id: "",
-            customer_id: "",
         });
         const client = openaiClient(cfg);
-        // OpenAI stores the resolved baseURL on the instance
-        expect((client as unknown as { baseURL: string }).baseURL).toBe(
-            "http://localhost:7080/proxy/openai/k/tok_test/v1/",
-        );
+        expect((client as unknown as { baseURL: string }).baseURL).toBe("http://localhost:7080/v1");
     });
 
-    it("falls back to sentinel apiKey when gateway_token is empty", () => {
-        const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080", gateway_token: "" });
+    it("sets X-MVGC-Target-Host to api.openai.com", () => {
+        const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080" });
         const client = openaiClient(cfg);
-        expect((client as unknown as { apiKey: string }).apiKey).toBe("axemere-gateway");
+        expect(headersOf(client)["X-MVGC-Target-Host"]).toBe("api.openai.com");
     });
 
-    it("uses gateway_token as apiKey when set", () => {
+    it("sends workload/project/account/customer/label attribution headers", () => {
+        // The exact gap axemere-sdks#31 reported for the Anthropic wrapper --
+        // openaiClient() had the identical gap, not just anthropicClient().
         const cfg = new AiGatewayConfig({
             gateway_url: "http://localhost:7080",
-            gateway_token: "my_token",
+            gateway_token: "tok_test",
+            workload_id: "wl_1",
+            project_id: "proj_1",
+            account_id: "acc_1",
+            customer_id: "cust_1",
+            labels: { env: "prod" },
         });
         const client = openaiClient(cfg);
-        expect((client as unknown as { apiKey: string }).apiKey).toBe("my_token");
+        const headers = headersOf(client);
+        expect(headers["Authorization"]).toBe("Bearer tok_test");
+        expect(headers["X-MVGC-Workload-ID"]).toBe("wl_1");
+        expect(headers["X-MVGC-Project-ID"]).toBe("proj_1");
+        expect(headers["X-MVGC-Account-ID"]).toBe("acc_1");
+        expect(headers["X-MVGC-Customer-ID"]).toBe("cust_1");
+        expect(headers["X-MVGC-Labels"]).toBe(JSON.stringify({ env: "prod" }));
+    });
+
+    it("merges a caller-supplied defaultHeaders with the gateway's own instead of replacing them", () => {
+        const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080", workload_id: "wl_1" });
+        const client = openaiClient(cfg, { defaultHeaders: { "X-Custom": "1" } });
+        const headers = headersOf(client);
+        expect(headers["X-Custom"]).toBe("1");
+        expect(headers["X-MVGC-Workload-ID"]).toBe("wl_1");
+    });
+
+    it("uses the placeholder apiKey regardless of gateway_token — the real credential is held by the gateway", () => {
+        const withoutToken = openaiClient(
+            new AiGatewayConfig({ gateway_url: "http://localhost:7080", gateway_token: "" }),
+        );
+        expect((withoutToken as unknown as { apiKey: string }).apiKey).toBe("axemere-proxy-managed");
+
+        const withToken = openaiClient(
+            new AiGatewayConfig({ gateway_url: "http://localhost:7080", gateway_token: "my_token" }),
+        );
+        expect((withToken as unknown as { apiKey: string }).apiKey).toBe("axemere-proxy-managed");
     });
 
     it("constructs with default config when no config passed", () => {
@@ -104,5 +138,19 @@ describe("azureOpenAIClient()", () => {
         const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080" });
         const client = azureOpenAIClient(cfg, "myresource.openai.azure.com", { apiVersion: "2024-10-01" });
         expect((client as unknown as { apiVersion: string }).apiVersion).toBe("2024-10-01");
+    });
+
+    it("merges a caller-supplied defaultHeaders with the gateway's own instead of replacing them", () => {
+        // axemere-sdks#42: defaultHeaders was spread before ...options, so any
+        // caller-supplied defaultHeaders silently wiped X-MVGC-Target-Host and
+        // every other gateway attribution header instead of merging with them.
+        const cfg = new AiGatewayConfig({ gateway_url: "http://localhost:7080", workload_id: "wl_1" });
+        const client = azureOpenAIClient(cfg, "myresource.openai.azure.com", {
+            defaultHeaders: { "X-Custom": "1" },
+        });
+        const opts = (client as unknown as { _options: { defaultHeaders: Record<string, string> } })._options;
+        expect(opts.defaultHeaders["X-Custom"]).toBe("1");
+        expect(opts.defaultHeaders["X-MVGC-Target-Host"]).toBe("myresource.openai.azure.com");
+        expect(opts.defaultHeaders["X-MVGC-Workload-ID"]).toBe("wl_1");
     });
 });

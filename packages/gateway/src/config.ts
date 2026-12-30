@@ -12,20 +12,27 @@ export interface AiGatewayOptions {
     timeout?: number;
 }
 
+// Throws on invalid JSON rather than silently falling back to {} — matching
+// the Python and Go SDKs, both of which raise/return an error on a bad
+// AXEMERE_LABELS value instead of failing quietly.
 function parseLabelsEnv(raw: string): Record<string, string> {
+    let parsed: unknown;
     try {
-        const parsed = JSON.parse(raw) as unknown;
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-            const result: Record<string, string> = {};
-            for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-                result[k] = String(v);
-            }
-            return result;
-        }
-    } catch {
-        // Ignore parse errors — return empty
+        parsed = JSON.parse(raw);
+    } catch (err) {
+        throw new Error(
+            `AXEMERE_LABELS is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+        );
     }
-    return {};
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("AXEMERE_LABELS must be a JSON object");
+    }
+
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        result[k] = typeof v === "string" ? v : JSON.stringify(v);
+    }
+    return result;
 }
 
 /**

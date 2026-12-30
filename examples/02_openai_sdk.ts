@@ -7,9 +7,10 @@
  * - Multi-turn conversation with message history
  * - Error handling for connectivity and policy errors
  *
- * openaiClient() sets baseURL = cfg.proxyUrl("openai"), which encodes workload_id,
- * project_id, account_id, and customer_id in the URL path so every request is
- * attributed automatically — no per-request headers or middleware needed.
+ * openaiClient() routes through the gateway's header-based ingress (baseURL = the
+ * gateway's own URL + X-MVGC-Target-Host), sending workload_id, project_id,
+ * account_id, customer_id, and labels as attribution headers automatically — no
+ * per-request code needed.
  *
  * Run:
  *   pnpm run:02
@@ -73,7 +74,6 @@ async function main(): Promise<void> {
     const cfg = new AiGatewayConfig();
     console.log(`Gateway: ${cfg.gateway_url}`);
     console.log(`Workload: ${cfg.workload_id}  Project: ${cfg.project_id}`);
-    console.log(`Proxy URL: ${cfg.proxyUrl("openai")}`);
 
     const client = openaiClient(cfg);
 

@@ -79,10 +79,15 @@ describe("AiGatewayConfig", () => {
         delete process.env["AXEMERE_LABELS"];
     });
 
-    it("uses empty labels when AXEMERE_LABELS is invalid JSON", () => {
+    it("throws when AXEMERE_LABELS is invalid JSON", () => {
         process.env["AXEMERE_LABELS"] = "not-json";
-        const cfg = new AiGatewayConfig();
-        expect(cfg.labels).toEqual({});
+        expect(() => new AiGatewayConfig()).toThrow(/AXEMERE_LABELS/);
+        delete process.env["AXEMERE_LABELS"];
+    });
+
+    it("throws when AXEMERE_LABELS is valid JSON but not an object", () => {
+        process.env["AXEMERE_LABELS"] = "[1, 2, 3]";
+        expect(() => new AiGatewayConfig()).toThrow(/AXEMERE_LABELS/);
         delete process.env["AXEMERE_LABELS"];
     });
 

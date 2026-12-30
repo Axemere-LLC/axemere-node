@@ -7,6 +7,53 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Version synchronized with the Python and Go SDKs at `2.0.0` — all three support identical
+  functionality, and version numbers will be kept in sync going forward.
+- **BREAKING:** an invalid `AXEMERE_LABELS` value now throws instead of silently falling back to
+  empty labels — matching the Python and Go SDKs, both of which already raised/returned an error
+  on bad input. Previously, a typo in `AXEMERE_LABELS` meant every request silently went out with
+  no labels at all, with nothing to indicate why.
+- **BREAKING:** per-call `labels` passed to `execute()` now merge on top of `AiGatewayConfig`'s
+  labels instead of replacing them entirely — matching the Go SDK and the sdk-interface-contract
+  spec (per-call keys win on conflict, config-only keys are kept). Previously, passing any
+  per-call labels silently discarded every config-level label.
+- **BREAKING:** `openaiClient()` and `anthropicClient()` now route through the gateway's
+  header-based ingress (`X-MVGC-Target-Host`), matching `azureOpenAIClient()`/`genaiClient()`,
+  instead of `cfg.proxyUrl()`. `baseURL` and `apiKey` on the returned client both change as a
+  result. This was necessary, not cosmetic: `proxyUrl()` has no way to carry attribution labels
+  at all, and both clients previously sent zero `workload_id`/`project_id`/`account_id`/
+  `customer_id`/`labels` attribution — every call was unattributed for cost/usage purposes.
+
+### Fixed
+- `azureOpenAIClient()`'s caller-supplied `defaultHeaders` silently replaced every gateway
+  attribution header (including `X-MVGC-Target-Host`) instead of merging with them — a caller
+  adding one custom header lost gateway routing entirely, with no error.
+- `QuotaExceededError.message` was hardcoded to the literal string `"Quota exceeded"` regardless
+  of what the gateway actually said — now uses the gateway's real `message` text (falling back to
+  the generic string only when the gateway omits one), matching Python and Go.
+- `vertex`'s host was the regional `us-central1-aiplatform.googleapis.com`, which the gateway
+  removed from its own registry (404s for every Gemini generation) — now the correct
+  `aiplatform.googleapis.com`.
+
+### Removed
+- `bytedance` was never actually added to the gateway's provider registry — every call to it was
+  routing to a provider the gateway doesn't recognize. Removed from `PROVIDER_ROUTES`.
+
+### Added
+- `ExecuteResponse.labels_dropped` and the final `StreamChunk.labels_dropped` now report when the
+  gateway drops attribution labels (over the per-call cap, or invalid), with a warning logged via
+  `console.warn`.
+- `custom` provider support (BYOC/catalog routing) — needs no `target_host`, matching
+  `bedrock`/`vertex`; the real destination is resolved server-side from the credential.
+- `QuotaExceededError.code` — `"no_subscription"` (the organization has no active subscription,
+  or a trial ran out of capacity) or `"rate_limited"` (an actual usage-based limit), when the
+  gateway sends one.
+
+---
+
+## [1.0.3] - 2026-12-05
+
 ### Fixed
 - Cohere now fully supports tool calling — the upstream gateway fix landed, closing the gap called
   out in the 1.0.2 Known Issues.
@@ -107,7 +154,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - `@axemere/gateway-openai`: unit tests now correctly isolate against live `AXEMERE_*` environment variables so the suite passes whether or not real credentials are present.
 - `@axemere/gateway-anthropic`: same test environment isolation fix as `gateway-openai`.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.1...v1.0.2
 [0.2.1]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Axemere-LLC/axemere-node/compare/v0.1.10...v0.2.0

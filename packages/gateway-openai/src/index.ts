@@ -12,6 +12,11 @@ export { AzureOpenAI };
  * the official openai package. All requests are proxied through the gateway, which
  * applies policy, budgets, and records usage.
  *
+ * Uses header-based routing (`X-MVGC-Target-Host` + the gateway's own URL), matching
+ * `azureOpenAIClient()`/`genaiClient()` — not `cfg.proxyUrl()`, which has no way to
+ * carry attribution labels and previously meant this client sent no
+ * workload/project/account/customer/label attribution at all.
+ *
  * @param config - AiGatewayConfig instance (reads env vars if omitted).
  * @param options - Additional OpenAI constructor options (merged after gateway defaults).
  */
@@ -20,10 +25,15 @@ export function openaiClient(
     options?: ConstructorParameters<typeof OpenAI>[0],
 ): OpenAI {
     const cfg = config ?? new AiGatewayConfig();
+    const headers = aiGatewayHeaders(cfg, { targetHost: "api.openai.com" });
     return new OpenAI({
-        baseURL: cfg.proxyUrl("openai") + "v1/",
-        apiKey: cfg.gateway_token || "axemere-gateway",
+        baseURL: cfg.gateway_url + "/v1",
+        apiKey: PLACEHOLDER_API_KEY,
         ...options,
+        // Computed after ...options (not before) so a caller-supplied
+        // defaultHeaders merges with the gateway's attribution headers
+        // instead of silently replacing them outright.
+        defaultHeaders: { ...headers, ...(options?.defaultHeaders as Record<string, string> | undefined) },
     });
 }
 
@@ -66,7 +76,10 @@ export function azureOpenAIClient(
         endpoint: cfg.gateway_url,
         apiKey: PLACEHOLDER_API_KEY,
         apiVersion: "2024-06-01",
-        defaultHeaders: headers,
         ...options,
+        // Computed after ...options (not before) so a caller-supplied
+        // defaultHeaders merges with the gateway's attribution headers
+        // instead of silently replacing them outright (axemere-sdks#42).
+        defaultHeaders: { ...headers, ...(options?.defaultHeaders as Record<string, string> | undefined) },
     });
 }

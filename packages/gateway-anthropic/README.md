@@ -36,6 +36,22 @@ Streaming works exactly as it does with the standard `@anthropic-ai/sdk` package
 | `AXEMERE_GATEWAY_URL` | Gateway base URL, e.g. `http://localhost:7080` |
 | `AXEMERE_GATEWAY_TOKEN` | Gateway token issued by the gateway |
 
+## Labels
+
+This package routes through the gateway's proxy mode, which doesn't read response headers back —
+so if the gateway drops attribution labels (over the 100/call cap, or invalid), the
+`X-MVGC-Labels-Dropped` header isn't surfaced automatically here. Read it yourself via the
+Anthropic SDK's own raw-response escape hatch:
+
+```typescript
+const { data: message, response: raw } = await client.messages
+  .create({ model: "claude-sonnet-4-6", max_tokens: 256, messages: [{ role: "user", content: "Hello" }] })
+  .withResponse();
+console.log(raw.headers.get("X-MVGC-Labels-Dropped"));
+```
+
+If you need `labels_dropped` on every call without this, use `@axemere/gateway`'s `execute()` instead.
+
 ## Links
 
 - [Axemere AI Gateway](https://axemere.ai)

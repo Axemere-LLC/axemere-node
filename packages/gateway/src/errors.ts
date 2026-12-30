@@ -46,6 +46,15 @@ export class PolicyDeniedError extends GatewayError {
 export class QuotaExceededError extends GatewayError {
     upgrade_url?: string;
     retry_after?: number;
+    /**
+     * Distinguishes *why* -- `"no_subscription"` (the organization has no
+     * active subscription, or a trial ran out of capacity) from
+     * `"rate_limited"` (an actual usage-based limit was hit). Undefined when
+     * the gateway doesn't send one (older gateway versions, or any other case
+     * not yet covered) -- callers should fall back to generic quota-exceeded
+     * handling rather than assume one of the two values is always present.
+     */
+    code?: string;
 
     constructor(message: string) {
         super(message);

@@ -32,10 +32,13 @@ export const PROVIDER_ROUTES: Record<string, ProviderRoute> = {
     upstage:      { host: "api.upstage.ai",                           path: "/v1/chat/completions",                    format: "openai" },
     fireworks:    { host: "api.fireworks.ai",                         path: "/inference/v1/chat/completions",          format: "openai" },
     qwen:         { host: "dashscope-intl.aliyuncs.com",              path: "/v1/chat/completions",                    format: "openai" },
-    bytedance:    { host: "ark.cn-beijing.volces.com",                path: "/api/v3/chat/completions",                format: "openai" },
     stepfun:      { host: "api.stepfun.com",                          path: "/v1/chat/completions",                    format: "openai" },
     bedrock:      { host: "bedrock-runtime.us-east-1.amazonaws.com",  path: "",                                        format: "openai" },
-    vertex:       { host: "us-central1-aiplatform.googleapis.com",    path: "",                                        format: "openai" },
+    // The 5 regional hosts this used to carry were removed from the MVGC
+    // registry 2026-12-03 (mvgc#632): every one of them 404s for every
+    // Gemini generation. aiplatform.googleapis.com (no region prefix) is
+    // the only host that's ever actually live.
+    vertex:       { host: "aiplatform.googleapis.com",                path: "",                                        format: "openai" },
     // azure_openai has no static host — the registry gives only HostSuffixes,
     // so callers must supply target_host explicitly. Path is Azure's own
     // REST shape, not the generic OpenAI-compatible path: the deployment
@@ -44,4 +47,12 @@ export const PROVIDER_ROUTES: Record<string, ProviderRoute> = {
     // (internal/connectors/azure_openai/connector.go just concatenates
     // host+TargetPath verbatim, no rewriting).
     azure_openai: { host: "",                                         path: "/openai/deployments/{model}/chat/completions?api-version=2024-12-01-preview", format: "openai" },
+    // BYOC/catalog routing (mvgc's DynamicConnector). Like bedrock/vertex,
+    // the real destination is resolved server-side from the credential
+    // (connector_id "custom:<id>"), not from anything in this table --
+    // host is a pure placeholder (matching the registry's own Hosts[0])
+    // and path is never read. format: "openai" is just the default body
+    // shape; a caller whose custom endpoint needs something else can
+    // already override any field via execute()'s passthrough params.
+    custom:       { host: "custom.proxy.mvgc.internal",                path: "",                                        format: "openai" },
 };
