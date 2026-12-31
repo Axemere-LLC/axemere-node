@@ -166,14 +166,32 @@ function messagesToGemini(
 // Response parsing
 // ---------------------------------------------------------------------------
 
+/**
+ * Extracts plain text from an OpenAI-format `content` field, which is
+ * usually a string but can be a list of typed blocks for reasoning models
+ * (e.g. mistral-large-latest sends {type: "thinking", ...} alongside
+ * {type: "text", ...}). Returns "" for anything else rather than the raw
+ * value, so callers never get a non-string where a string is promised.
+ */
+function extractOpenAIFormatText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+        return (content as Array<{ type?: string; text?: string }>)
+            .filter((b) => b?.type === "text")
+            .map((b) => b.text ?? "")
+            .join("");
+    }
+    return "";
+}
+
 function parseOpenAIBody(body: Record<string, unknown>): AIMessage {
     const choices = body["choices"] as
-        | Array<{ message?: { content?: string; tool_calls?: unknown[] } }>
+        | Array<{ message?: { content?: unknown; tool_calls?: unknown[] } }>
         | undefined;
     if (!choices?.length) return new AIMessage({ content: "" });
 
     const message = choices[0].message ?? {};
-    const content = message.content ?? "";
+    const content = extractOpenAIFormatText(message.content);
     const rawToolCalls = message.tool_calls;
 
     if (!rawToolCalls?.length) return new AIMessage({ content });
@@ -252,9 +270,9 @@ function extractStreamText(
 ): string {
     if (format === "openai") {
         const choices = (chunk["choices"] as
-            | Array<{ delta?: { content?: string } }>
+            | Array<{ delta?: { content?: unknown } }>
             | undefined) ?? [];
-        return choices[0]?.delta?.content ?? "";
+        return extractOpenAIFormatText(choices[0]?.delta?.content);
     }
     if (format === "anthropic") {
         if (chunk["type"] === "content_block_delta") {

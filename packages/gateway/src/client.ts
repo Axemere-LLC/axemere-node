@@ -572,9 +572,9 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
         } else {
             // OpenAI-compatible format
             const choices = providerBody["choices"] as
-                | Array<{ message?: { content?: string } }>
+                | Array<{ message?: { content?: unknown } }>
                 | undefined;
-            content = choices?.[0]?.message?.content ?? "";
+            content = extractOpenAIFormatText(choices?.[0]?.message?.content);
         }
     }
 
@@ -588,6 +588,26 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
         provider_response: providerBody,
         tool_calls:        extractToolCalls(providerBody, provider),
     };
+}
+
+type OpenAIContentBlock = { type?: string; text?: string };
+
+/**
+ * Extracts plain text from an OpenAI-format `content` field, which is
+ * usually a string but can be a list of typed blocks for reasoning models
+ * (e.g. mistral-large-latest sends {type: "thinking", ...} alongside
+ * {type: "text", ...}). Returns "" for anything else rather than the raw
+ * value, so callers never get a non-string where a string is promised.
+ */
+function extractOpenAIFormatText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+        return (content as OpenAIContentBlock[])
+            .filter((b) => b?.type === "text")
+            .map((b) => b.text ?? "")
+            .join("");
+    }
+    return "";
 }
 
 function extractToolCalls(providerBody: Record<string, unknown> | undefined, provider: string): ToolCall[] {
@@ -751,9 +771,9 @@ function parseStreamResponse(response: Response, provider: string): AsyncIterabl
 
                         // OpenAI-compatible delta format
                         const choices = chunk["choices"] as
-                            | Array<{ delta?: { content?: string } }>
+                            | Array<{ delta?: { content?: unknown } }>
                             | undefined;
-                        const delta = choices?.[0]?.delta?.content;
+                        const delta = extractOpenAIFormatText(choices?.[0]?.delta?.content);
                         if (delta) {
                             yield { content: delta, is_final: false };
                         }

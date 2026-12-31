@@ -192,6 +192,41 @@ describe("AiGatewayClient — successful response (OpenAI)", () => {
         expect(res.provider).toBe("openai");
         expect(res.metering.tokens_in).toBe(10);
     });
+
+    it("extracts the text block and skips the thinking block when content is list-shaped (axemere-sdks#56)", async () => {
+        // Reasoning models (e.g. mistral-large-latest) send message.content as
+        // a list of typed blocks instead of a plain string.
+        mockFetch(() =>
+            jsonResponse({
+                decision: "allow",
+                record_id: "rec_1",
+                metering: { cost_usd: "0.001", tokens_in: 10, tokens_out: 20 },
+                result: {
+                    status_code: 200,
+                    body: {
+                        model: "mistral-large-latest",
+                        choices: [{
+                            message: {
+                                content: [
+                                    { type: "thinking", thinking: [{ type: "text", text: "reasoning..." }] },
+                                    { type: "text", text: "Hello there!" },
+                                ],
+                            },
+                        }],
+                    },
+                },
+            }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const res = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "mistral",
+            model: "mistral-large-latest",
+        });
+
+        expect(res.content).toBe("Hello there!");
+    });
 });
 
 describe("AiGatewayClient — labels_dropped", () => {
@@ -290,6 +325,34 @@ describe("AiGatewayClient — labels_dropped", () => {
             reasons: ["over_cap"],
             keys: ["foo", "bar"],
         });
+    });
+
+    it("extracts the text block and skips the thinking block in a streamed list-shaped delta.content (axemere-sdks#56)", async () => {
+        const sse =
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"reasoning..."}]}]},"finish_reason":null}]}\n\n' +
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[]},{"type":"text","text":"Hello there!"}]},"finish_reason":"stop"}]}\n\n';
+        mockFetch(
+            () =>
+                new Response(sse, {
+                    status: 200,
+                    headers: { "Content-Type": "text/event-stream" },
+                }),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const stream = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "mistral",
+            model: "mistral-large-latest",
+            stream: true,
+        });
+
+        let text = "";
+        for await (const chunk of stream) {
+            text += chunk.content;
+        }
+
+        expect(text).toBe("Hello there!");
     });
 });
 

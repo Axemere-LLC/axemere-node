@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `@axemere/gateway` and `@axemere/gateway-langchain`: an OpenAI-format `message.content`/
+  `delta.content` that's a list of typed blocks (reasoning models, e.g. `mistral-large-latest`,
+  send `{type: "thinking", ...}` alongside `{type: "text", ...}`) was returned raw instead of as
+  text — silently dropping all visible output for both buffered and streaming calls, with no
+  error. Now extracts and concatenates only `{type: "text", ...}` blocks, matching how the
+  `anthropic`/`cohere` branches already handled block-shaped content.
+
+---
+
+## [2.0.0] - 2026-12-30
+
 ### Changed
 - Version synchronized with the Python and Go SDKs at `2.0.0` — all three support identical
   functionality, and version numbers will be kept in sync going forward.
@@ -154,7 +166,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - `@axemere/gateway-openai`: unit tests now correctly isolate against live `AXEMERE_*` environment variables so the suite passes whether or not real credentials are present.
 - `@axemere/gateway-anthropic`: same test environment isolation fix as `gateway-openai`.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.3...v2.0.0
 [1.0.3]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.1...v1.0.2
 [0.2.1]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.0...v0.2.1

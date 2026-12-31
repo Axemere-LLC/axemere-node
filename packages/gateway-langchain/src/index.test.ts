@@ -143,6 +143,71 @@ describe("ChatAiGateway — _generate wire body", () => {
     });
 });
 
+describe("ChatAiGateway — _stream (openai format, list-shaped delta.content)", () => {
+    // axemere-sdks#56: reasoning models (e.g. mistral-large-latest) send
+    // delta.content as a list of typed blocks instead of a plain string.
+    // Confirms the fix extracts only {type: "text"} blocks and drops
+    // {type: "thinking"} blocks, instead of yielding the raw list.
+    function mockSseFetch(lines: string[]) {
+        const body = lines.map((l) => `data: ${l}\n\n`).join("") + "data: [DONE]\n\n";
+        return jest.spyOn(globalThis, "fetch").mockResolvedValue(
+            new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+        );
+    }
+
+    afterEach(() => jest.restoreAllMocks());
+
+    const cfg = new AiGatewayConfig({
+        gateway_url: "http://localhost:7080",
+        gateway_token: "tok_test",
+    });
+
+    async function collectText(llm: ChatAiGateway): Promise<string> {
+        let text = "";
+        for await (const chunk of llm._stream([], {} as never)) {
+            text += chunk.text ?? "";
+        }
+        return text;
+    }
+
+    it("extracts the text block and skips the thinking block", async () => {
+        mockSseFetch([
+            JSON.stringify({
+                choices: [{
+                    delta: {
+                        content: [
+                            { type: "thinking", thinking: [{ type: "text", text: "reasoning..." }] },
+                        ],
+                    },
+                }],
+            }),
+            JSON.stringify({
+                choices: [{
+                    delta: {
+                        content: [
+                            { type: "thinking", thinking: [{ type: "text", text: "more reasoning..." }] },
+                            { type: "text", text: "Hello there!" },
+                        ],
+                    },
+                }],
+            }),
+        ]);
+
+        const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
+        expect(await collectText(llm)).toBe("Hello there!");
+    });
+
+    it("still handles plain string content (non-reasoning models)", async () => {
+        mockSseFetch([
+            JSON.stringify({ choices: [{ delta: { content: "Hello" } }] }),
+            JSON.stringify({ choices: [{ delta: { content: " there!" } }] }),
+        ]);
+
+        const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
+        expect(await collectText(llm)).toBe("Hello there!");
+    });
+});
+
 describe("proxy re-exports", () => {
     it("aiGatewayOpenAIClient is a function", () => {
         expect(typeof aiGatewayOpenAIClient).toBe("function");
