@@ -19,13 +19,14 @@ import {
     GatewayError,
     PolicyDeniedError,
     PROVIDER_ROUTES,
+    QuotaExceededError,
     translateAnthropicTools,
     translateGeminiTools,
 } from "@axemere/gateway";
 import { openaiClient } from "@axemere/gateway-openai";
 import { anthropicClient } from "@axemere/gateway-anthropic";
 
-export { AiGatewayConfig, GatewayError, PolicyDeniedError };
+export { AiGatewayConfig, GatewayError, PolicyDeniedError, QuotaExceededError };
 export { openaiClient as aiGatewayOpenAIClient };
 export { anthropicClient as aiGatewayAnthropicClient };
 
@@ -506,7 +507,13 @@ export class ChatAiGateway extends BaseChatModel {
             throw err;
         }
 
-        if (response.status === 429) throw new GatewayError("Request rate limited by gateway");
+        if (response.status === 429) {
+            const message = typeof data["message"] === "string" ? data["message"] : "Quota exceeded";
+            const err = new QuotaExceededError(message);
+            err.upgrade_url = typeof data["upgrade_url"] === "string" ? data["upgrade_url"] : undefined;
+            err.code         = typeof data["code"] === "string" ? data["code"] : undefined;
+            throw err;
+        }
         if (response.status >= 400) {
             throw new GatewayError(
                 `Gateway returned HTTP ${response.status}: ${JSON.stringify(data)}`,
@@ -580,11 +587,18 @@ export class ChatAiGateway extends BaseChatModel {
         if (!response.ok) {
             let errData: unknown;
             try { errData = await response.json(); } catch { errData = undefined; }
+            const d = (errData as Record<string, unknown> | undefined) ?? {};
             if (response.status === 403) {
-                const d = (errData as Record<string, unknown> | undefined) ?? {};
                 const reason = String(d["reason"] ?? d["message"] ?? `HTTP ${response.status}`);
                 const err = new PolicyDeniedError(reason);
                 err.reason = reason;
+                throw err;
+            }
+            if (response.status === 429) {
+                const message = typeof d["message"] === "string" ? d["message"] : "Quota exceeded";
+                const err = new QuotaExceededError(message);
+                err.upgrade_url = typeof d["upgrade_url"] === "string" ? d["upgrade_url"] : undefined;
+                err.code         = typeof d["code"] === "string" ? d["code"] : undefined;
                 throw err;
             }
             throw new GatewayError(`Gateway returned HTTP ${response.status}`);

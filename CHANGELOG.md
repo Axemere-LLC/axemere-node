@@ -8,6 +8,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- `@axemere/gateway-langchain`'s `ChatAiGateway` now raises `QuotaExceededError` for the gateway's
+  own HTTP 429, in both its buffered and streaming paths, matching `PolicyDeniedError`'s existing
+  correct behavior there. `ChatAiGateway` has its own independent error-handling (doesn't delegate
+  to `AiGatewayClient`) and had never raised this specific type, in any version. A caller catching
+  `GatewayError` (the shared base class) is unaffected; one catching `QuotaExceededError`
+  specifically around a `ChatAiGateway` call previously never matched — it does now. Also now
+  re-exports `QuotaExceededError` alongside `GatewayError`/`PolicyDeniedError`, which it already
+  exported.
+
+---
+
+## [2.0.2] - 2027-01-01
+
+### Fixed
 - `execute()`'s streamed iterable now raises the same typed `QuotaExceededError` (429) and
   `PolicyDeniedError` (policy deny) the buffered path already raises, instead of a generic
   `GatewayError` for every 4xx. A caller catching `GatewayError` (the shared base class) is
@@ -177,7 +191,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - `@axemere/gateway-openai`: unit tests now correctly isolate against live `AXEMERE_*` environment variables so the suite passes whether or not real credentials are present.
 - `@axemere/gateway-anthropic`: same test environment isolation fix as `gateway-openai`.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.2...HEAD
+[2.0.2]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.3...v2.0.0
 [1.0.3]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...v1.0.3

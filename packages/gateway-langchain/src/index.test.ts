@@ -1,5 +1,5 @@
 import { AiGatewayConfig, PROVIDER_ROUTES } from "@axemere/gateway";
-import { ChatAiGateway, aiGatewayOpenAIClient, aiGatewayAnthropicClient } from "./index";
+import { ChatAiGateway, QuotaExceededError, aiGatewayOpenAIClient, aiGatewayAnthropicClient } from "./index";
 
 describe("ChatAiGateway — construction", () => {
     it("can be instantiated with a valid provider", () => {
@@ -141,6 +141,30 @@ describe("ChatAiGateway — _generate wire body", () => {
         const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
         await expect(llm.invoke("hi")).rejects.toBeInstanceOf(Error);
     });
+
+    it("throws QuotaExceededError on the gateway's own HTTP 429 (axemere-sdks#72)", async () => {
+        // ChatAiGateway has its own independent error handling (doesn't
+        // delegate to AiGatewayClient) and never raised QuotaExceededError
+        // for the gateway's own top-level 429, in either _generate or _stream.
+        mockFetch(
+            {
+                error: "quota_exceeded",
+                message: "Axemere quota for organization org_x: ...",
+                upgrade_url: "https://up",
+                code: "rate_limited",
+            },
+            429,
+        );
+        const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
+        try {
+            await llm.invoke("hi");
+            throw new Error("expected QuotaExceededError");
+        } catch (err) {
+            expect(err).toBeInstanceOf(QuotaExceededError);
+            expect((err as QuotaExceededError).upgrade_url).toBe("https://up");
+            expect((err as QuotaExceededError).code).toBe("rate_limited");
+        }
+    });
 });
 
 describe("ChatAiGateway — _stream (openai format, list-shaped delta.content)", () => {
@@ -205,6 +229,40 @@ describe("ChatAiGateway — _stream (openai format, list-shaped delta.content)",
 
         const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
         expect(await collectText(llm)).toBe("Hello there!");
+    });
+});
+
+describe("ChatAiGateway — _stream gateway-level errors (axemere-sdks#72)", () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    const cfg = new AiGatewayConfig({
+        gateway_url: "http://localhost:7080",
+        gateway_token: "tok_test",
+    });
+
+    it("throws QuotaExceededError on the gateway's own HTTP 429", async () => {
+        jest.spyOn(globalThis, "fetch").mockResolvedValue(
+            new Response(
+                JSON.stringify({
+                    error: "quota_exceeded",
+                    message: "Axemere quota for organization org_x: ...",
+                    upgrade_url: "https://up",
+                    code: "rate_limited",
+                }),
+                { status: 429 },
+            ),
+        );
+
+        const llm = new ChatAiGateway({ provider: "openai", model: "gpt-4o-mini", config: cfg });
+        let caught: unknown;
+        try {
+            for await (const _chunk of llm._stream([], {} as never)) { /* drain */ }
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(QuotaExceededError);
+        expect((caught as QuotaExceededError).upgrade_url).toBe("https://up");
+        expect((caught as QuotaExceededError).code).toBe("rate_limited");
     });
 });
 
