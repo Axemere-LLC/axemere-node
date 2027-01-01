@@ -487,15 +487,14 @@ export function translateGeminiTools(tools: unknown): unknown {
     return result;
 }
 
-async function parseResponse(response: Response, provider: string): Promise<ExecuteResponse> {
-    let data: unknown;
-    try {
-        data = await response.json();
-    } catch {
-        throw new GatewayError(`Failed to parse JSON response: HTTP ${response.status}`);
-    }
-
-    const obj = data as Record<string, unknown>;
+/**
+ * Throws the typed error matching response/data, or returns if response.ok.
+ * Shared by the buffered and streaming paths (axemere-sdks#66) so both throw
+ * the same specific error for the same condition, instead of streaming
+ * falling back to a generic GatewayError for everything.
+ */
+function raiseForErrorStatus(response: Response, data: unknown): void {
+    const obj = (data as Record<string, unknown>) ?? {};
 
     if (obj["decision"] === "deny") {
         const err = new PolicyDeniedError(
@@ -526,6 +525,19 @@ async function parseResponse(response: Response, provider: string): Promise<Exec
         err.response_body = data;
         throw err;
     }
+}
+
+async function parseResponse(response: Response, provider: string): Promise<ExecuteResponse> {
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch {
+        throw new GatewayError(`Failed to parse JSON response: HTTP ${response.status}`);
+    }
+
+    const obj = data as Record<string, unknown>;
+
+    raiseForErrorStatus(response, data);
 
     const result = obj["result"] as Record<string, unknown> | undefined;
 
@@ -682,12 +694,9 @@ function parseStreamResponse(response: Response, provider: string): AsyncIterabl
                 try {
                     data = await response.json();
                 } catch {
-                    data = undefined;
+                    throw new GatewayError(`Failed to parse JSON response: HTTP ${response.status}`);
                 }
-                const err = new GatewayError(`HTTP ${response.status}`);
-                err.status_code   = response.status;
-                err.response_body = data;
-                throw err;
+                raiseForErrorStatus(response, data);
             },
         };
     }

@@ -39,6 +39,19 @@ function makeClientWithLabels(labels: Record<string, string>): AiGatewayClient {
     return new AiGatewayClient(cfg);
 }
 
+// Substrings of a PolicyDeniedError reason that mean "this gateway test
+// account's environment doesn't have this provider set up" rather than a
+// real regression (axemere-sdks#65) -- seen in practice: "credential not
+// available: ..." (no credential stored) and "no route configured for this
+// target host" (no route/connector wired up at all, distinct from a
+// missing credential).
+const ENV_GAP_REASON_MARKERS = ["credential", "no route configured"];
+
+function isEnvGapError(err: unknown): err is PolicyDeniedError {
+    return err instanceof PolicyDeniedError
+        && ENV_GAP_REASON_MARKERS.some((marker) => err.reason.includes(marker));
+}
+
 describeLive("Live: basic completion", () => {
     it("returns non-empty content from the managed gateway", async () => {
         const client = makeClient();
@@ -92,15 +105,14 @@ describeLive("Live: basic completion across providers", () => {
                 expect(result.content).toBeTruthy();
                 expect(result.record_id).toBeTruthy();
             } catch (err) {
-                // This gateway test account only has a BYOK/OAuth credential
-                // configured for Anthropic; providers it has no credential
-                // for fail policy evaluation before the request ever reaches
-                // the upstream provider. That's an account-configuration gap,
-                // not a code regression — skip rather than fail. A real
+                // This gateway test account may have no credential or no
+                // route at all for some providers. That's an
+                // account/environment-configuration gap, not a code
+                // regression — skip rather than fail. A real
                 // request/response shaping bug would surface as a different
-                // error (an upstream 4xx) once a credential is configured.
-                if (err instanceof PolicyDeniedError && err.reason.includes("credential")) {
-                    console.warn(`skipping ${provider}: no credential configured — ${err.reason}`);
+                // error (an upstream 4xx) once the provider is actually set up.
+                if (isEnvGapError(err)) {
+                    console.warn(`skipping ${provider}: environment gap — ${err.reason}`);
                     return;
                 }
                 throw err;
@@ -138,24 +150,42 @@ describeLive("Live: bedrock/vertex tool calls", () => {
     for (const { provider, model, plainMaxTokens } of cases) {
         it(`${provider}: returns non-empty content (plain)`, async () => {
             const client = makeClient();
-            const result = await client.execute({
-                provider,
-                model,
-                messages: [{ role: "user", content: "Reply with the single word: pong" }],
-                max_tokens: plainMaxTokens,
-            });
+            let result;
+            try {
+                result = await client.execute({
+                    provider,
+                    model,
+                    messages: [{ role: "user", content: "Reply with the single word: pong" }],
+                    max_tokens: plainMaxTokens,
+                });
+            } catch (err) {
+                if (isEnvGapError(err)) {
+                    console.warn(`skipping ${provider}: environment gap — ${err.reason}`);
+                    return;
+                }
+                throw err;
+            }
             expect(result.content).toBeTruthy();
         }, 30000);
 
         it(`${provider}: returns structured tool_calls`, async () => {
             const client = makeClient();
-            const result = await client.execute({
-                provider,
-                model,
-                messages: [{ role: "user", content: "What is the weather in Boston?" }],
-                max_tokens: 200,
-                tools,
-            });
+            let result;
+            try {
+                result = await client.execute({
+                    provider,
+                    model,
+                    messages: [{ role: "user", content: "What is the weather in Boston?" }],
+                    max_tokens: 200,
+                    tools,
+                });
+            } catch (err) {
+                if (isEnvGapError(err)) {
+                    console.warn(`skipping ${provider}: environment gap — ${err.reason}`);
+                    return;
+                }
+                throw err;
+            }
             expect(result.tool_calls).toHaveLength(1);
             expect(result.tool_calls[0].name).toBe("get_weather");
         }, 30000);
@@ -247,28 +277,46 @@ describeLive("Live: Gemini tool_choice translation", () => {
 
     it("none suppresses tool use", async () => {
         const client = makeClient();
-        const result = await client.execute({
-            provider: "gemini",
-            model: "gemini-3.8-flash",
-            messages: [{ role: "user", content: "What is the weather in Boston?" }],
-            max_tokens: 200,
-            tools: [weatherTool],
-            tool_choice: "none",
-        });
+        let result;
+        try {
+            result = await client.execute({
+                provider: "gemini",
+                model: "gemini-3.8-flash",
+                messages: [{ role: "user", content: "What is the weather in Boston?" }],
+                max_tokens: 200,
+                tools: [weatherTool],
+                tool_choice: "none",
+            });
+        } catch (err) {
+            if (isEnvGapError(err)) {
+                console.warn(`skipping gemini: environment gap — ${err.reason}`);
+                return;
+            }
+            throw err;
+        }
         expect(result.tool_calls).toHaveLength(0);
         expect(result.content).toBeTruthy();
     }, 30000);
 
     it("required forces tool use", async () => {
         const client = makeClient();
-        const result = await client.execute({
-            provider: "gemini",
-            model: "gemini-3.8-flash",
-            messages: [{ role: "user", content: "What is the weather in Boston?" }],
-            max_tokens: 200,
-            tools: [weatherTool],
-            tool_choice: "required",
-        });
+        let result;
+        try {
+            result = await client.execute({
+                provider: "gemini",
+                model: "gemini-3.8-flash",
+                messages: [{ role: "user", content: "What is the weather in Boston?" }],
+                max_tokens: 200,
+                tools: [weatherTool],
+                tool_choice: "required",
+            });
+        } catch (err) {
+            if (isEnvGapError(err)) {
+                console.warn(`skipping gemini: environment gap — ${err.reason}`);
+                return;
+            }
+            throw err;
+        }
         expect(result.tool_calls).toHaveLength(1);
         expect(result.tool_calls[0].name).toBe("get_weather");
     }, 30000);

@@ -8,6 +8,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- `execute()`'s streamed iterable now raises the same typed `QuotaExceededError` (429) and
+  `PolicyDeniedError` (policy deny) the buffered path already raises, instead of a generic
+  `GatewayError` for every 4xx. A caller catching `GatewayError` (the shared base class) is
+  unaffected; one catching `QuotaExceededError`/`PolicyDeniedError` specifically around a streamed
+  call previously never matched — it does now.
+
+---
+
+## [2.0.1] - 2026-12-31
+
+### Fixed
 - `@axemere/gateway` and `@axemere/gateway-langchain`: an OpenAI-format `message.content`/
   `delta.content` that's a list of typed blocks (reasoning models, e.g. `mistral-large-latest`,
   send `{type: "thinking", ...}` alongside `{type: "text", ...}`) was returned raw instead of as
@@ -166,7 +177,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - `@axemere/gateway-openai`: unit tests now correctly isolate against live `AXEMERE_*` environment variables so the suite passes whether or not real credentials are present.
 - `@axemere/gateway-anthropic`: same test environment isolation fix as `gateway-openai`.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/Axemere-LLC/axemere-node/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.3...v2.0.0
 [1.0.3]: https://github.com/Axemere-LLC/axemere-node/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Axemere-LLC/axemere-node/compare/v0.2.1...v1.0.2

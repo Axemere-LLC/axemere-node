@@ -354,6 +354,80 @@ describe("AiGatewayClient — labels_dropped", () => {
 
         expect(text).toBe("Hello there!");
     });
+
+    it("raises QuotaExceededError for a streamed 429 (axemere-sdks#66)", async () => {
+        mockFetch(() =>
+            new Response(
+                JSON.stringify({
+                    error: "quota_exceeded",
+                    message: "Axemere quota for organization org_x: ...",
+                    upgrade_url: "https://up",
+                    code: "rate_limited",
+                }),
+                { status: 429 },
+            ),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const stream = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stream: true,
+        });
+
+        await expect(async () => {
+            for await (const _chunk of stream) { /* drain */ }
+        }).rejects.toBeInstanceOf(QuotaExceededError);
+    });
+
+    it("raises PolicyDeniedError for a streamed policy denial (axemere-sdks#66)", async () => {
+        mockFetch(() =>
+            new Response(
+                JSON.stringify({ decision: "deny", reason: "budget exceeded", record_id: "rec_1" }),
+                { status: 403 },
+            ),
+        );
+
+        const client = new AiGatewayClient(baseConfig);
+        const stream = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stream: true,
+        });
+
+        let caught: unknown;
+        try {
+            for await (const _chunk of stream) { /* drain */ }
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(PolicyDeniedError);
+        expect((caught as PolicyDeniedError).reason).toBe("budget exceeded");
+    });
+
+    it("still raises a generic GatewayError for a streamed 4xx that isn't quota/policy (axemere-sdks#66)", async () => {
+        mockFetch(() => new Response(JSON.stringify({}), { status: 418 }));
+
+        const client = new AiGatewayClient(baseConfig);
+        const stream = await client.execute({
+            messages: [{ role: "user", content: "hi" }],
+            provider: "openai",
+            model: "gpt-4o-mini",
+            stream: true,
+        });
+
+        let caught: unknown;
+        try {
+            for await (const _chunk of stream) { /* drain */ }
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(GatewayError);
+        expect(caught).not.toBeInstanceOf(QuotaExceededError);
+        expect(caught).not.toBeInstanceOf(PolicyDeniedError);
+    });
 });
 
 describe("AiGatewayClient — successful response (Anthropic)", () => {
